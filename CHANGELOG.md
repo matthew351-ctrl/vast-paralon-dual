@@ -8,6 +8,22 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
 
 ## Unreleased
 
+- **A Paralon tenant unlists Vast.** In dual mode, while a Paralon
+  container other than the agent and a rental (an inference worker, model
+  download or benchmark) runs on the machine and Paralon shows no rental,
+  a listed Vast machine is unlisted through the usual path (took-off flag
+  and listing terms saved first) and relisted on those terms once the
+  container is gone and its 5-minute settle is over. Ported from the
+  fleet's W-459 VAST_OFF (owner ruling).
+  - Whatever `on_paralon_rental` says: unlike a rental, such a container
+    cannot be reclaimed through Paralon's API with notice, and the fleet
+    unlists for it under its keep-listed rule too.
+  - Never under a Vast renter, running or stored (rule 1 kills those
+    containers instead), never on an unreadable machine, never in mode
+    `vast`. While Paralon is rented (the API or a rental container), the
+    rental's own `on_paralon_rental` rule decides.
+  - Only while one runs, as in the fleet: the settle after it holds the
+    relist but never unlists a Vast machine still listed.
 - **Fix: rule 1's machine half runs when an API read fails.** A gap older
   than this release (it predates the Paralon-state work above): a pass
   that could not read Vast, could not read Paralon, or could not find the
@@ -108,7 +124,8 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
   - An unreadable machine holds as before. The hold runs at the normal pass
     interval, not `fast_poll_s` (it can last hours).
   - Unchanged: a Vast renter arriving still kills those containers at once
-    (rule 1), and they never unlist a listed Vast machine by themselves.
+    (rule 1). (Since the bullet above, a running one also unlists a listed
+    Vast machine.)
 - **Web UI: the Paralon state says only what is true now.**
   - "This tool paused it and owes the un-pause" (and "Owes: Paralon
     un-pause") shows only while the node reads paused: online, closed to

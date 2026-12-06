@@ -53,6 +53,10 @@ Mode rules:
               Paralon RENTAL container (label paralon.type=rental) runs on the
               machine; with docker_events the unlist happens the moment that
               container starts (v0.5.0), not at the next pass.
+              A Paralon TENANT (a Paralon container other than the agent
+              and a rental, running while Paralon shows no rental) unlists
+              Vast whatever the policy; never under a Vast renter, running
+              or stored (Unreleased; the fleet's W-459 VAST_OFF).
            3. When the reason ends, relist ONLY what this tool took off. After
               a Paralon rental, for a machine with `paralon_agent`, Vast is
               relisted only once no Paralon rental container runs and the GPU
@@ -541,9 +545,23 @@ class Controller:
         policy = self.cfg.on_paralon_rental
 
         paralon_off = vast_renter or mode == "vast" or stored > 0
-        vast_off = mode == "paralon" or (
+        # A PARALON TENANT UNLISTS VAST (the fleet's W-459 VAST_OFF): a
+        # Paralon container other than the agent and a rental runs on the
+        # machine while Paralon shows no rental -- whatever on_paralon_rental
+        # says (unlike a rental, it cannot be reclaimed through the API).
+        # Never under a Vast renter, running or stored; never on an unread
+        # machine. Its settle only holds the relist (rule 3).
+        tenants = ([c.name for c in leftovers(machine.containers)]
+                   if machine is not None else [])
+        tenant_off = (mode == "dual" and bool(tenants) and not paralon_rented
+                      and not vast_renter and not stored)
+        vast_off = mode == "paralon" or tenant_off or (
             mode == "dual" and paralon_rented and not vast_renter
             and policy == "unlist_vast")
+        if tenant_off and vm.listed:
+            self._decide(m, f"a Paralon container runs on the machine ({', '.join(tenants)}) "
+                         "and Paralon shows no rental: a tenant whatever the API says -- "
+                         "unlist Vast")
         # After a Paralon rental, Vast is relisted only once its container is
         # gone and the GPU is free (v0.5.0); the host's idle job restarts on
         # the same condition, after the relist.
@@ -551,6 +569,9 @@ class Controller:
         handback_block = self._handback_block(m, machine, rentals, tenant_block)
         vast_block = (handback_block if self.mstate(m)["took_off"]["vast"]
                       and not node.rented else None)
+        if tenant_off and not vm.listed and st["took_off"]["vast"]:
+            # off for the tenant: the same reason the relist will hold on
+            self._decide(m, f"hold: not relisting Vast yet -- {tenant_block}")
 
         # Pause Paralon BEFORE reclaiming, so a reclaimed node is not open to
         # a new rental in the gap between the two calls.
@@ -587,7 +608,7 @@ class Controller:
         # A tenant hold can last hours (an inference worker) and its settle
         # names its end: no fast passes for it, only for the GPU-free wait.
         vast_held = bool(vast_block) and not vast_off and not vm.listed
-        self._warn_tenant_hold(m, vast_held and vast_block == tenant_block,
+        self._warn_tenant_hold(m, tenant_off or (vast_held and vast_block == tenant_block),
                                tenant_block)
         self._track_recovery(m, bool(agent_renter), node,
                              vast_held and vast_block != tenant_block)
