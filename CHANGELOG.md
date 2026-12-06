@@ -31,9 +31,11 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
     reading if it is within the slow read cadence
     (`paralon_min_get_interval_s` + `poll_interval_s`; no extra call).
     Otherwise the API counts as unknown.
-  - If the API then reads the node rented beside the Vast renter and this
-    tool had stopped the agent, the agent is started ONCE for that rental
-    (after the reclaim is sent) so it can run the reclaim; its other
+  - If the API then reads the node rented beside the Vast renter, the
+    rental's container runs on the machine and this tool had stopped the
+    agent, the agent is started ONCE for that rental (after the reclaim is
+    sent) so it can run the reclaim -- never on the API's word alone, which
+    with the agent stopped can be a stale reading; its other
     containers are still killed every pass, and it is stopped again once
     the rental ends. One warning if that start fails, or if the rental is
     still on the API 5 minutes later.

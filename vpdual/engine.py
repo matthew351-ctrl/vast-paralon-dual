@@ -1065,8 +1065,9 @@ class Controller:
         renter's process is on the GPU yet, and the rental's own sidecars
         are among those containers (a resume is rule 1 for a running one).
         `api_rented`: Paralon's API itself reads the node rented beside a
-        running Vast renter: an agent THIS tool stopped is started once for
-        that rental, to run the reclaim (_reclaim_start)."""
+        running Vast renter: while the rental's container runs on the
+        machine, an agent THIS tool stopped is started once for that rental,
+        to run the reclaim (_reclaim_start)."""
         flags = self.mstate(m)["took_off"]
         extra = [] if stored_only and rented else leftovers(containers)
         names = ", ".join(c.name for c in extra)
@@ -1093,8 +1094,13 @@ class Controller:
                         self._save()  # the owed start is on disk first
                     steps.append(("stop", agent))
         start = None
+        # Only while the rental's container runs on the machine: with none,
+        # the API's "rented" is an error (the node reads offline because the
+        # agent is stopped) and a start would only put the agent beside the
+        # renter -- or flap with the API.
         if (control.managed and api_rented and agent is not None
-                and not agent.running):
+                and not agent.running
+                and any(c.running and c.paralon_type == RENTAL for c in containers)):
             start = self._reclaim_start(m, agent, flags)
         if extra and not steps:
             self._decide(m, f"{renter}: stop Paralon's containers ({names})")
@@ -1115,8 +1121,9 @@ class Controller:
 
     def _reclaim_start(self, m, agent, flags):
         """The start for a reclaim, or None: only for an agent this tool
-        stopped, only after the reclaim was sent, and only ONCE per rental
-        (the mark clears when the API reads no rental)."""
+        stopped, only after the reclaim was sent, only while the rental's
+        container runs (the caller), and only ONCE per rental (the mark
+        clears when the API reads no rental)."""
         mid = m.vast_machine_id
         if (not flags["agent"] or mid in self._reclaim_agent
                 or self.mstate(m)["reclaim_sent_at"] is None):

@@ -423,8 +423,9 @@ read holds on its own.
    stopped and one warning is sent; while the API cannot be read, a rental
    container counts as rented, and a different rental container starts a
    fresh 3 minutes). If the API then reads the node rented beside the Vast
-   renter and this tool had stopped the agent, it is started once for that
-   rental, after the reclaim is sent, to run the reclaim (one warning if the
+   renter while the rental's container runs on the machine, and this tool
+   had stopped the agent, it is started once for that rental, after the
+   reclaim is sent, to run the reclaim (never on the API's word alone) (one warning if the
    start fails or the rental is still there 5 minutes later). The agent is
    stopped once the rental has ended. Its other containers are killed even
    then, whatever the API says of the node, and with `agent_control: none`

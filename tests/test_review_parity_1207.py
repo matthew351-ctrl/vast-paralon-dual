@@ -661,6 +661,28 @@ class OrphanLagThenTheApiReadsRented(Base):
         self.assertNotIn(START, d.writes)
 
 
+class NoReclaimStartWithoutARentalContainer(Base):
+    """probe8: the API's "rented" with no rental container on the machine is
+    an error (the node reads offline because the agent is stopped): no start
+    for the reclaim, and a flipping API makes nothing flap."""
+
+    def test_no_container_no_start_and_no_flap(self):
+        v, p, d = FakeVast(running=1), FakeParalon(available=False), FakeDocker()
+        d.add(*VAST_C)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        c.poll()
+        self.assertEqual(d.writes, [("stop", ["agent1"])])
+        p.rented = True
+        self.passes(c, 120, step=30)
+        self.assertNotIn(START, d.writes)
+        for i in range(6):                           # the API flips
+            p.rented = i % 2 == 0
+            self.now[0] += 30
+            c.poll()
+        self.assertEqual(d.writes, [("stop", ["agent1"])])
+        self.assertFalse(d.get("agent1").running)
+
+
 class OrphanVerdictBelongsToItsContainer(Base):
     def test_a_new_rental_container_is_not_inherited(self):
         v, p, d = FakeVast(running=1), FakeParalon(available=False), FakeDocker()
