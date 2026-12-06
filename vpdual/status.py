@@ -14,6 +14,7 @@ pass's own reads, and the web UI serves the file instead of reading both
 sides again -- one /api/status then costs no vastai, Paralon or SSH call.
 """
 
+import copy
 import logging
 import os
 
@@ -223,6 +224,11 @@ def pass_snapshot(ctl, cfg):
         return None
     shadow = Controller(cfg, ctl.vast, ctl.paralon, ctl.store, dry_run=True,
                         clock=ctl.clock, docker=_Replay(dict(ctl.last_machines)))
+    # The service's agent-start settle and back-off (copies: never touched),
+    # so "next pass would" shows the real wait, not a fresh one.
+    shadow._agent_free = dict(ctl._agent_free)
+    shadow._agent_start = copy.deepcopy(ctl._agent_start)
+    shadow._pass_gap = 0.0            # "next pass" follows this one at once
     return status_data(shadow, cfg, read=(ctl.last_read, ctl.last_read_error))
 
 

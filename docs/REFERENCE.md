@@ -416,6 +416,9 @@ read holds on its own.
    renter those containers are left running, but they hold Vast's relist:
    see rule 3.) While a Paralon rental is being reclaimed the agent stays
    up, because it runs the reclaim; it is stopped once the rental has ended.
+   Its other containers are killed even then, whatever the API says of the
+   node, and with `agent_control: none` too (the agent itself is left
+   alone there).
    A Paralon rental's container and Vast's containers are never touched. If
    Docker restarts and brings the agent back during the rental, the next pass
    stops it again.
@@ -436,6 +439,10 @@ read holds on its own.
    paused out: the tool warns, keeps the node paused so no new rental
    follows, and a resume is handled as above (reclaim). Vast does not count
    your own default job in either count.
+   **For the Paralon agent a stored instance is a renter** (since
+   Unreleased): the agent is stopped and the containers it started are
+   killed as for a running renter, and it is started again only once
+   nothing is stored. No `fast_poll_s` passes while one is stored.
 2. **Paralon rented, no Vast renter** (dual mode): per `on_paralon_rental`.
    "Rented" is the API's `rented` **or** a Paralon rental container running
    on the machine (the API can lag it by a minute):
@@ -453,14 +460,19 @@ read holds on its own.
    machine is **recovering**: passes run every `fast_poll_s` (5 s) until the
    GPU is actually free (no compute process, at most `gpu_free_mib` in use)
    and has stayed free, with no Vast renter, on every pass for 2 minutes
-   (each pass reads Vast afresh; a renter, a busy GPU, an unreadable machine
-   or a gap of over 30 s between passes starts the 2 minutes again, and so
-   does a restart): a hand-over from one Vast renter to the next is then not
-   a start-then-stop of an agent that can reach the renter's GPU and
-   containers. Then the agent is started. A start that fails (`docker start`
-   errors, or the agent is down again within 10 minutes) is retried after 10
-   minutes, doubling to 6 hours, with one warning notification until the
-   agent runs again; no `fast_poll_s` passes meanwhile. Then it waits
+   (each pass reads Vast afresh; a renter, a stored instance, a busy GPU,
+   an unreadable machine, an unreadable Vast or Paralon read, or an idle gap
+   of over 30 s -- or 3 x `fast_poll_s` -- between the end of one pass and
+   the start of the next starts the 2 minutes again, and so does a restart;
+   a slow pass does not): a hand-over from one Vast renter to the next is
+   then not a start-then-stop of an agent that can reach the renter's GPU
+   and containers. `status` and the web UI show the same wait. A start
+   still not made 10 minutes after the renter left warns once. Then the
+   agent is started. A start that fails (`docker start` errors, or the
+   agent is down again within 10 minutes, even after a read showed it
+   running) is retried after 10 minutes, doubling to 6 hours, with one
+   warning notification until the agent has run 10 minutes; no
+   `fast_poll_s` passes meanwhile. Then it waits
    until the node shows online on Paralon (a fresh `GET /nodes` once a
    minute, as Paralon's docs advise),
    and only then sets it available. These flags live in the
@@ -481,10 +493,14 @@ read holds on its own.
    relisting Vast yet -- a Paralon container runs on the machine (<name>): a
    tenant whatever Paralon's API says`), nor for 5 minutes after the last
    one is gone (`settling until <time>`; Paralon's download and its next
-   inference worker follow each other). The time it was last seen is kept in
-   the state file, so a restart does not cut the wait short. This hold can
-   last as long as the agent keeps such a container running; it uses the
-   normal pass interval, not `fast_poll_s`. A Vast renter arriving still
+   inference worker follow each other). The time it was last seen is saved
+   to the state file every pass, so a restart or a mode change does not cut
+   the wait short. This hold can last as long as the agent keeps such a
+   container running; it uses the normal pass interval, not `fast_poll_s`,
+   and warns once when it has held the relist for 10 minutes. If the node
+   disappears from `GET /nodes` (deleted, or re-created with a new id), the
+   Vast machine this tool unlisted is relisted, but only under the same
+   hold, and not while the machine is unreadable. A Vast renter arriving still
    kills those containers at once (rule 1). Why: on a fleet machine Vast was
    relisted under a running `paralon-inference-*` container that Paralon's
    API did not report, and Vast's own bandwidth test then ran out of GPU
@@ -570,7 +586,7 @@ the tool does not list the machine and logs `hold: cannot relist Vast: ...`.
 | `armed` | `false` = every decision is logged as `NOT ARMED: would ...` and nothing is changed on Vast, Paralon or Docker (`init` writes `false`); `true` = act. Left out = `true`, so a config from before v0.8.0 keeps working. `arm` or the Settings tab sets it |
 | `notify_command` | optional shell command run for warnings and confirmed side changes (see Notifications) |
 | `machines` | list of `{vast_machine_id, paralon_node_id}`, each with an optional `paralon_agent` and an optional `vast_listing` that overrides the top-level one |
-| `machines[].agent_control` | how the Paralon agent is stopped and started (v0.8.0): `docker` (default: its container), `systemd` (`systemctl --user stop` / `start` of `paralon_agent_unit` over the same local / ssh path; the user needs a systemd instance, `loginctl enable-linger`; the containers the agent started are still killed with `docker`), or `none` (the agent is never stopped, started or waited for; the other protections that use `paralon_agent` stay) |
+| `machines[].agent_control` | how the Paralon agent is stopped and started (v0.8.0): `docker` (default: its container), `systemd` (`systemctl --user stop` / `start` of `paralon_agent_unit` over the same local / ssh path; the user needs a systemd instance, `loginctl enable-linger`; the containers the agent started are still killed with `docker`), or `none` (the agent is never stopped, started or waited for; the other protections that use `paralon_agent` stay, including killing the containers it started under a Vast renter) |
 | `machines[].paralon_agent_unit` | the agent's systemd `--user` unit, e.g. `paralon-agent.service`; required with `agent_control: "systemd"` |
 | `machines[].name` | optional label for people (up to 64 characters), shown by `status` and the web UI. Left out, the hostname Vast reports for the machine is shown, else the Vast machine id. Only a label: commands and the web UI's switch still use the Vast machine id |
 | `machines[].paralon_agent` | how to run `docker` on that machine: `local`, or `user@host` for ssh (key login, `BatchMode`; the user must be in the `docker` group). **Required for the protections**: renter detection from the machine's own containers, `docker_events`, stopping Paralon's agent and its leftovers during Vast rentals, stopping your idle job during Paralon rentals, and the GPU-free waits before the agent starts and before Vast is relisted. Left out, the tool has only Vast's running count and Paralon's API on a 60 s pass |

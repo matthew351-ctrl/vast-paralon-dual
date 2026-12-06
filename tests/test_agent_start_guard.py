@@ -168,9 +168,11 @@ class FailedStart(Base):
         settle_agent_start(c, self.now)
         self.assertTrue(d.get("agent1").running)
         self.now[0] += 5
-        c.poll()                                    # confirmed: flag and spell cleared
+        c.poll()                                    # confirmed: flag cleared
         self.assertFalse(self.mstate()["took_off"]["agent"])
-        self.assertEqual(c._agent_start, {})
+        self.assertIn(111, c._agent_start)          # watched for 10 min after the start
+        self.passes(c, 600, step=60)
+        self.assertEqual(c._agent_start, {})        # ran 10 min: the spell is over
         # the next rental's failed start notifies again
         v.running = 1
         self.now[0] += 5

@@ -16,7 +16,8 @@ import unittest
 from vpdual.engine import Controller
 from vpdual.vast import VastCLI, VastError
 
-from helpers import FakeDocker, FakeParalon, FakeVast, TempDirMixin, make_config
+from helpers import (FakeDocker, FakeParalon, FakeVast, TempDirMixin, make_config,
+                     settle_agent_start)
 
 OFF = ("available", "node-1", False)
 ON = ("available", "node-1", True)
@@ -37,7 +38,8 @@ class Base(TempDirMixin, unittest.TestCase):
             agent=TARGET, idle=("me/miner",)):
         cfg = make_config(self.state_path, policy, agent=agent)
         cfg.idle_job_images = list(idle)
-        c = Controller(cfg, vast, paralon, self.store, clock=lambda: 1000.0,
+        self.now = [1000.0]
+        c = Controller(cfg, vast, paralon, self.store, clock=lambda: self.now[0],
                        docker=docker if docker is not None else FakeDocker())
         c.set_mode(mode)
         return c
@@ -70,6 +72,10 @@ class Fix1StoredInstanceKeepsParalonPaused(Base):
         c.poll()                                   # still stored: stays paused
         self.assertEqual(p.writes, [OFF])
         v.resident = 0
+        # a stored instance kept the agent stopped too (review M4): it is
+        # started after its 2-minute settle, then the node comes back
+        settle_agent_start(c, self.now)
+        self.assertEqual(p.writes, [OFF])
         c.poll()
         self.assertEqual(p.writes, [OFF, ON])
         c.poll()

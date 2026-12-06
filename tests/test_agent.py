@@ -65,10 +65,12 @@ class VastRenterStopsTheAgent(Base):
         self.assertEqual(d.writes.count(("stop", ["agent1"])), 2)
 
     def test_agent_stays_up_while_a_paralon_rental_is_reclaimed(self):
+        # ... but its inference worker is killed: the API reading the node
+        # rented never shields a leftover from the Vast renter (review H1)
         d = FakeDocker().add(*INFER)
         p = FakeParalon(available=False, rented=True)
         self.ctl(FakeVast(running=1), p, d).poll()
-        self.assertEqual(d.writes, [])
+        self.assertEqual(d.writes, [("kill", ["inf1"])])
         self.assertIn(("reclaim", "node-1"), p.writes)
         self.assertFalse(self.mstate()["took_off"]["agent"])
 

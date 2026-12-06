@@ -18,6 +18,7 @@ not unlist), and a relist restores the machine's own prices.
 
 import json
 import logging
+import math
 import os
 import tempfile
 
@@ -72,15 +73,18 @@ def _clean(saved):
     tries = saved.get("relist_attempts")
     if isinstance(tries, int) and not isinstance(tries, bool) and tries > 0:
         st["relist_attempts"] = tries
-    if isinstance(saved.get("relist_next_at"), (int, float)) and \
-            not isinstance(saved.get("relist_next_at"), bool):
-        st["relist_next_at"] = saved["relist_next_at"]
-    if isinstance(saved.get("tenant_seen_at"), (int, float)) and \
-            not isinstance(saved.get("tenant_seen_at"), bool):
-        st["tenant_seen_at"] = saved["tenant_seen_at"]
+    for key in ("relist_next_at", "tenant_seen_at"):
+        if _finite(saved.get(key)):
+            st[key] = saved[key]
     if isinstance(saved.get("decisions"), list):
         st["decisions"] = saved["decisions"][-MAX_DECISIONS:]
     return st
+
+
+def _finite(value):
+    """A real, finite number (a time): never a bool, NaN or infinity."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
 
 
 def owes_something(mstate):

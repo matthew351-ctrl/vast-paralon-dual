@@ -14,19 +14,35 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
   renter to the next must not start it in the gap.
   - The start waits until the machine reads no Vast renter and the GPU free
     on consecutive passes for 120 s, each pass with its own Vast read. A
-    renter, a busy GPU, an unreadable machine, a gap of over 30 s between
-    passes (3 x `fast_poll_s` if that is more) or a restart starts the
-    count again. The log names when the wait ends: `hold: ... starting the
-    Paralon agent once both stay so on every pass until <time>`.
+    renter, a busy GPU, an unreadable machine, an unreadable Vast or
+    Paralon read, an idle gap of over 30 s between the end of one pass and
+    the start of the next (3 x `fast_poll_s` if that is more) or a restart
+    starts the count again. A slow pass (an ssh hanging on another machine)
+    does not. The log names when the wait ends: `hold: ... starting the
+    Paralon agent once both stay so on every pass until <time>`, and
+    `status` / the web UI show the service's own wait.
+  - A start still not made 10 minutes after the renter left (the GPU never
+    reads free, or the 2-minute run keeps restarting) warns once.
   - A failed start -- `docker start` / `systemctl --user start` erroring,
-    or the agent read down again within 10 minutes of a start -- is retried
-    after 10 minutes, doubling to 6 hours, with ONE warning notification
-    until the agent reads running again (it was one a pass, rate-limited to
-    one per 10 minutes). No `fast_poll_s` passes while it backs off.
+    or the agent down again within 10 minutes of a start, even after a read
+    showed it running -- is retried after 10 minutes, doubling to 6 hours,
+    with ONE warning notification until the agent has run 10 minutes (it
+    was one a pass, rate-limited to one per 10 minutes). No `fast_poll_s`
+    passes while it backs off. A stop of ours under a new renter is not a
+    failed start.
+  - **A stored Vast instance is a renter for the agent**: it is stopped
+    (and the containers it started killed) while an instance is stored,
+    and started only once none is (it could resume onto the GPU at any
+    moment). No `fast_poll_s` passes while one is stored.
+  - Under a Vast renter, the agent's other containers (inference worker,
+    download, benchmark) are killed whatever the API says: while a Paralon
+    rental is reclaimed only the agent itself stays up, and with
+    `agent_control: none` they are killed too (the agent is left alone).
   - An unreadable machine under a Vast renter already notified (`cannot
     read the machine`, at once, then at most every 10 minutes); now tested.
-  - Ported from the fleet's W-460 start rules (120 s settle, 600 s
-    doubling back-off, one notice a spell).
+  - Ported from the fleet's W-460 rules (120 s settle, 600 s doubling
+    back-off, one notice a spell, any stored instance a renter, only a
+    real Paralon rental keeps the agent up).
 - **A Paralon container on the machine holds Vast's relist, whatever
   Paralon's API says.** This reverses v0.5.0's choice to ignore Paralon's
   leftovers (the agent's inference workers, model downloads and benchmarks)
@@ -37,11 +53,15 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
   - While one runs, a Vast relist this tool owes and the host's idle job
     start both hold: `hold: not relisting Vast yet -- a Paralon container
     runs on the machine (<name>): a tenant whatever Paralon's API says`.
+    The relist after the node disappears from `GET /nodes` holds the same
+    way, and on an unreadable machine.
   - And for 5 minutes after the last one is gone (`settling until <time>`):
     Paralon's download and its next inference worker follow each other.
-    The time one was last seen is kept in the state file
-    (`tenant_seen_at`), so a restart does not cut the settle short; a clock
-    stepped back settles from now.
+    The time one was last seen is saved to the state file every pass
+    (`tenant_seen_at`), so a restart or a mode change does not cut the
+    settle short; a clock stepped back settles from now. A saved time
+    that is not a finite number is ignored.
+  - A relist held this way for 10 minutes warns once per hold.
   - An unreadable machine holds as before. The hold runs at the normal pass
     interval, not `fast_poll_s` (it can last hours).
   - Unchanged: a Vast renter arriving still kills those containers at once
