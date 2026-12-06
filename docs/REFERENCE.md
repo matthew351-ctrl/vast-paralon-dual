@@ -400,7 +400,8 @@ the rental.
 Each pass (every 60 s by default, every `fast_poll_s` = 5 s while a machine
 is recovering, see rule 3) reads both sides first: one
 `vastai show machines --raw` and one `GET /nodes`, shared by all machines. If
-either read fails, it does nothing and logs `hold`. A machine missing from a
+either read fails, it writes nothing to Vast or Paralon and logs `hold`
+(only rule 1's machine half still runs, below). A machine missing from a
 read holds on its own.
 
 1. **Vast renter running** (any mode): Paralon is set `available: false`. If
@@ -416,10 +417,18 @@ read holds on its own.
    renter those containers are left running, but they hold Vast's relist:
    see rule 3.) While a Paralon rental is being reclaimed the agent stays
    up, because it runs the reclaim (a rental counts from its container on
-   the machine, before the API shows it); it is stopped once the rental has
-   ended. Its other containers are killed even then, whatever the API says
+   the machine, before the API shows it -- for 3 minutes at most beside a
+   running Vast renter: a rental container the API never shows is taken as
+   an orphan, the agent is stopped and one warning is sent); it is stopped
+   once the rental has ended. Its other containers are killed even then, whatever the API says
    of the node, and with `agent_control: none` too (the agent itself is
    left alone there).
+   **This machine half needs no API**: on a pass that cannot read Vast or
+   Paralon, or cannot find the node, a running Vast renter the machine
+   shows (a `C.<id>` container, or Vast's running count when Vast was read)
+   still gets the agent stopped and its containers killed; the Paralon
+   pause and the reclaim wait for the API (a fix in Unreleased: before,
+   such a pass did nothing).
    A Paralon rental's container and Vast's containers are never touched. If
    Docker restarts and brings the agent back during the rental, the next pass
    stops it again.
@@ -501,9 +510,11 @@ read holds on its own.
    tenant whatever Paralon's API says`), nor for 5 minutes after the last
    one is gone (`settling until <time>`; Paralon's download and its next
    inference worker follow each other). The time it was last seen is saved
-   to the state file at most once a minute while one runs, so a restart or
-   a mode change does not cut the wait short (it may count from up to a
-   minute early: at least 4 minutes). This hold can last as long as the agent keeps such a
+   to the state file at most once a minute while one runs, and the exact
+   last sighting on the first pass with none, so the wait is the full 5
+   minutes and a restart or a mode change does not cut it short (a restart
+   while one runs may count from up to a minute early). This hold can last
+   as long as the agent keeps such a
    container running; it uses the normal pass interval, not `fast_poll_s`,
    and warns once when it has held the relist for 10 minutes. If the node
    disappears from `GET /nodes` (deleted, or re-created with a new id), the

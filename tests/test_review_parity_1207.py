@@ -7,7 +7,7 @@ import unittest
 
 from vpdual import notify
 from vpdual.engine import (AGENT_START_BACKOFF_MAX_S, AGENT_START_RETRY_S,
-                           TENANT_SETTLE_S, Controller)
+                           RENTAL_ONLY_HOLD_S, TENANT_SETTLE_S, Controller)
 from vpdual.state import StateStore, _clean
 from vpdual.status import pass_snapshot
 
@@ -15,6 +15,7 @@ from helpers import (FakeDocker, FakeParalon, FakeVast, TempDirMixin, make_confi
                      settle_agent_start)
 
 SIDE = ("s1", "ghcr.io/paraloncloud/sidecar:1", "paralon-sidecar-abc")
+VAST_C = ("c9", "renter/img:1", "C.999")       # a Vast renter's container
 
 TARGET = "user@gpu1"
 INFER = ("inf1", "vllm/vllm-openai:latest", "paralon-inference-qwen3-3b")
@@ -432,6 +433,111 @@ class LaAtLeastThreeFreePasses(Base):
         self.now[0] += 5
         c.poll()                                     # the third
         self.assertEqual(d.writes.count(START), 1)
+
+
+# -- final check (probe5) ------------------------------------------------------
+class Rule1RunsWhenAnApiReadFails(Base):
+    """Rule 1's machine half (stop the agent, kill its containers) needs no
+    API: a pass that cannot read Vast or Paralon, or cannot find the node,
+    still runs it for a renter it can see. A gap since before bfda4b8."""
+
+    def setup_listed(self):
+        v, p, d = FakeVast(), FakeParalon(available=True), FakeDocker()
+        d.add(*INFER)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        c.poll()
+        self.assertEqual(d.writes, [])
+        return c, v, p, d
+
+    def outage(self, c):
+        with self.assertLogs("vpdual", "WARNING"):
+            self.passes(c, 300, step=60)
+
+    def test_paralon_unreadable_with_a_renter(self):
+        c, v, p, d = self.setup_listed()
+        d.add(*VAST_C)
+        v.running = 1
+        p.fail_read = True
+        self.outage(c)
+        self.assertEqual(d.writes, [("stop", ["agent1"]), ("kill", ["inf1"])])
+        self.assertEqual(p.writes, [])               # no API write: the API is down
+        self.assertTrue(self.mstate()["took_off"]["agent"])
+
+    def test_paralon_unreadable_vast_count_alone(self):
+        c, v, p, d = self.setup_listed()
+        v.running = 1                                # pulling: no container yet
+        p.fail_read = True
+        self.outage(c)
+        self.assertEqual(d.writes, [("stop", ["agent1"]), ("kill", ["inf1"])])
+
+    def test_vast_unreadable_with_a_renter_container(self):
+        c, v, p, d = self.setup_listed()
+        d.add(*VAST_C)
+        v.fail_read = True
+        self.outage(c)
+        self.assertEqual(d.writes, [("stop", ["agent1"]), ("kill", ["inf1"])])
+
+    def test_vast_unreadable_and_no_renter_touches_nothing(self):
+        c, v, p, d = self.setup_listed()
+        v.fail_read = True
+        self.outage(c)
+        self.assertEqual(d.writes, [])
+
+    def test_node_missing_with_a_renter(self):
+        c, v, p, d = self.setup_listed()
+        d.add(*VAST_C)
+        v.running = 1
+        p.nodes.clear()
+        self.outage(c)
+        self.assertEqual(d.writes, [("stop", ["agent1"]), ("kill", ["inf1"])])
+        self.assertEqual(p.writes, [])
+
+
+class TenantSettleFromTheLastSighting(Base):
+    def test_full_settle_with_the_once_a_minute_save(self):
+        v, p, d = FakeVast(), FakeParalon(available=False, rented=True), FakeDocker()
+        d.add(*RENTAL)
+        c = self.ctl(v, p, d)
+        c.poll()
+        p.rented = False
+        d.containers_ = [x for x in d.containers_ if x.id != "r1"]
+        d.add(*INFER)
+        self.passes(c, 300, step=30)                 # last sighting 1300
+        last = self.now[0]
+        d.containers_ = [x for x in d.containers_ if x.id != "inf1"]
+        self.passes(c, 30, step=30)
+        on_disk = StateStore(self.state_path).load([111])["machines"]["111"]
+        self.assertEqual(on_disk["tenant_seen_at"], last)
+        self.now[0] = last + TENANT_SETTLE_S - 1
+        c.poll()
+        self.assertEqual(lists(v), [])
+        self.now[0] = last + TENANT_SETTLE_S
+        c.poll()
+        self.assertEqual(len(lists(v)), 1)
+
+
+class RentalContainerAloneIsCapped(Base):
+    def test_orphan_rental_container_stops_the_agent_after_3_min(self):
+        v, p, d = FakeVast(running=1), FakeParalon(available=False), FakeDocker()
+        d.add(*RENTAL).add(*VAST_C)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        c.poll()
+        self.passes(c, RENTAL_ONLY_HOLD_S - 20, step=20)
+        self.assertEqual(d.writes, [])               # the API may still be lagging
+        with self.assertLogs("vpdual", "WARNING"):
+            self.passes(c, 20)
+        self.assertEqual(d.writes, [("stop", ["agent1"])])
+        self.passes(c, 600, step=60)
+        self.assertEqual(len(self.sent("orphaned rental container")), 1)
+        self.assertNotIn("r1", [i for w in d.writes for i in w[1]])   # never touched
+
+    def test_api_rented_is_not_capped(self):
+        v, p, d = FakeVast(running=1), FakeParalon(available=False, rented=True), FakeDocker()
+        d.add(*RENTAL).add(*VAST_C)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        self.passes(c, 600, step=60)
+        self.assertEqual(d.writes, [])
+        self.assertEqual(self.sent("orphaned"), [])
 
 
 if __name__ == "__main__":

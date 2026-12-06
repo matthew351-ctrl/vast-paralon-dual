@@ -8,6 +8,20 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
 
 ## Unreleased
 
+- **Fix: rule 1's machine half runs when an API read fails.** A gap older
+  than this release (it predates the Paralon-state work above): a pass
+  that could not read Vast, could not read Paralon, or could not find the
+  Paralon node returned before rule 1, so the Paralon agent and the
+  containers it started kept running beside a Vast renter for as long as
+  the outage lasted. Now, on each of those passes, a machine with
+  `paralon_agent` that reads a running Vast renter (a `C.<id>` container on
+  the machine, or Vast's running count when Vast was readable) still gets
+  the agent stopped and its containers killed -- no API needed. The
+  Paralon pause and the reclaim still wait for the API.
+  - A Paralon rental container alone (no rental on the API) keeps the agent
+    up beside a running Vast renter for 3 minutes at most: then it is
+    taken as an orphan, the agent is stopped and one warning is sent. The
+    container itself is never touched.
 - **The Paralon agent starts after a Vast rental only once the machine
   has stayed free for 2 minutes, and a failed start backs off.** The agent
   can reach a renter's GPU and containers, so a hand-over from one Vast
@@ -67,10 +81,11 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
   - And for 5 minutes after the last one is gone (`settling until <time>`):
     Paralon's download and its next inference worker follow each other.
     The time one was last seen is saved to the state file
-    (`tenant_seen_at`) at most once a minute while one runs, so a restart
-    or a mode change does not cut the settle short (it counts from up to
-    a minute early: at least 4 minutes); a clock stepped back settles from
-    now. A saved time that is not a finite number is ignored.
+    (`tenant_seen_at`) at most once a minute while one runs, and the exact
+    last sighting on the first pass with none, so the settle runs its full
+    5 minutes and a restart or a mode change does not cut it short (a
+    restart while one runs may count from up to a minute early); a clock
+    stepped back settles from now. A saved time that is not a finite number is ignored.
   - A relist held this way for 10 minutes warns once per hold (the
     node-missing relist too).
   - An unreadable machine holds as before. The hold runs at the normal pass
