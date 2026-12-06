@@ -532,7 +532,9 @@ read holds on its own.
    while one runs may count from up to a minute early). This hold can last
    as long as the agent keeps such a
    container running; it uses the normal pass interval, not `fast_poll_s`,
-   and warns once when it has held the relist for 10 minutes. If the node
+   and warns once when it has held a relist this tool owes for 10 minutes
+   while the node is not available on Paralon either (a tenant on an
+   available node is Paralon's own work, however long). If the node
    disappears from `GET /nodes` (deleted, or re-created with a new id), the
    Vast machine this tool unlisted is relisted, but only once the hand-back
    is safe as above: no rental container, no Paralon tenant or settle, the
@@ -556,7 +558,15 @@ beside a Paralon tenant** (rule 3: a Paralon container other than the agent
 and a rental): one running beside it is stopped the same way (`<container>
 running (a tenant whatever the API says): stop the host's idle job ...`),
 and started again once the tenant is gone and its 5-minute settle is over.
-Not under a Vast renter.
+Not under a Vast renter, running or stored, and not for a tenant rule 1
+killed earlier in the same pass. A stop that does not take beside a tenant
+(the job still reads running, or the stop fails) is retried after 30 s,
+doubling to 10 minutes between attempts, with ONE warning notification once
+the job still runs after 4 attempts (`the host's idle job (<name>) still
+runs beside a Paralon tenant after 4 stop attempts`); each attempt's failure
+is logged only. The spell ends once the job reads stopped or no tenant
+remains. Under a Paralon rental the stop is retried every pass, as before:
+the renter shares the GPU with it.
 
 - **A Vast default job** (a running `C.<id>` container whose image matches):
   stopped and started through Vast, because Vast's daemon restarts a default
@@ -757,14 +767,21 @@ container can be removed with `docker rm`.
   minute, writes beyond the limit wait for a later pass.
 - Docker on each GPU machine (only with `paralon_agent`; directly, or one
   `ssh -o BatchMode=yes user@host docker ...` per command):
-  each pass, one read of the machine (`docker ps -a --no-trunc --format ...`
-  and `nvidia-smi`); on a Vast arrival `docker stop -t 2 <id>` for the agent,
+  each pass, one read of the machine (`docker ps -a --no-trunc --format ...`,
+  then `docker inspect --format '{{.Id}} {{.Config.Image}}'` for at most 8
+  rows whose image shows as a bare id -- none when no row does -- and
+  `nvidia-smi`); on a Vast arrival `docker stop -t 2 <id>` for the agent,
   then `docker kill <id>` for the containers it started; `docker start <id>`
   for the agent; `docker stop -t 2 <id>` / `docker start <id>` for your
   idle job when it is a plain container; and `docker events` (one
   long-lived stream per machine; it prints each started container's name,
   image and `paralon.type` label). The agent is found by its image (`ghcr.io/paraloncloud/agent`),
-  because it renames its own container when it updates. Each pass also runs
+  because it renames its own container when it updates. Once its image's
+  tag has moved to a newer image, `docker ps` shows the old image's bare id
+  (`sha256:...`): the image name is then read from the container's
+  `Config.Image`, and a bare-id container named `paralon-agent` whose name
+  could not be read is the agent too (since Unreleased; before, such an
+  agent read as a Paralon tenant and as no agent at all). Each pass also runs
   one short shell command for the Jupyter pin: `docker image inspect`, then
   `docker create` only if the pin is missing, and `docker rm` of older pins.
   While the agent is stopped, once every `jupyter_refresh_s` (default 3600) a

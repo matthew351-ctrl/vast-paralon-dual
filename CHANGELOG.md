@@ -16,7 +16,13 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
   stop`; saved to the `idle_job` list first) and started again once the
   tenant is gone and its 5-minute settle is over. Ported from the fleet's
   W-459 STOP_OURS (owner ruling).
-  - Never under a Vast renter; nothing but the idle job is touched.
+  - Never under a Vast renter, running or stored, nor for a tenant rule 1
+    killed earlier in the same pass; nothing but the idle job is touched.
+  - A stop that does not take (the job still reads running, or the stop
+    fails) backs off 30 s doubling to 10 min between attempts and warns
+    ONCE a spell, after 4 attempts (the fleet's W-459 r3); the spell ends
+    once the job reads stopped or no tenant remains. Under a Paralon
+    rental the stop is still retried every pass.
 - **A Paralon tenant unlists Vast.** In dual mode, while a Paralon
   container other than the agent and a rental (an inference worker, model
   download or benchmark) runs on the machine and Paralon shows no rental,
@@ -33,6 +39,16 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
     rental's own `on_paralon_rental` rule decides.
   - Only while one runs, as in the fleet: the settle after it holds the
     relist but never unlists a Vast machine still listed.
+  - The agent itself is never a tenant, also once its image's tag has
+    moved and `docker ps` shows a bare `sha256:` id: the machine read
+    resolves such a row's `Config.Image` (one `docker inspect`, at most 8
+    rows, only when a row shows a bare id), and a bare-id container named
+    `paralon-agent` is the agent too. It is still stopped under a Vast
+    renter as the agent. A bare-id idle job or Paralon container is named
+    by the same reading.
+  - The 10-minute "Vast relist held" warning goes out only while a relist
+    is owed and the node is not available on Paralon: a tenant on an
+    available node is Paralon's own work, however long.
 - **Fix: rule 1's machine half runs when an API read fails.** A gap older
   than this release (it predates the Paralon-state work above): a pass
   that could not read Vast, could not read Paralon, or could not find the

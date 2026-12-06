@@ -86,10 +86,28 @@ PS_FORMAT = "{{.ID}}\t{{.Image}}\t{{.Names}}\t{{.State}}\t{{.Label \"%s\"}}" % T
 # Vast names every rental's container C.<contract id> (Docker and VM rentals).
 VAST_NAME_RE = re.compile(r"^C\.\d+$")
 GPU_MARK = "---gpu---"
+IMG_MARK = "---img---"
+# A container whose image's tag has since moved to a newer image: `docker ps`
+# shows the old image's bare id, not its name (the agent after an update).
+BARE_ID_RE = re.compile(r"^(sha256:)?[0-9a-f]{12,64}$")
+AGENT_NAME = "paralon-agent"
+RESOLVE_MAX = 8      # bare-id rows resolved a read, at most
+# One shell: the containers, then each bare-id row's image NAME (its
+# Config.Image, one `docker inspect` only when a row shows a bare id). A
+# container gone between the two reads keeps its bare id.
+PS_SCRIPT = (
+    f"ps=$(docker ps -a --no-trunc --format '{PS_FORMAT}') && "
+    f"printf '%s\\n' \"$ps\" && echo {IMG_MARK} && "
+    "ids=$(printf '%s\\n' \"$ps\" | cut -f1,2 | "
+    "grep -E '[[:space:]](sha256:)?[0-9a-f]{12,64}$' | "
+    f"cut -f1 | head -n {RESOLVE_MAX}) && "
+    "{ [ -z \"$ids\" ] || docker inspect --format '{{.Id}} {{.Config.Image}}' "
+    "$ids 2>/dev/null || true; }"
+)
 # One shell: containers, then the GPU. nvidia-smi missing or failing reads
 # "gpu unreadable", never "free".
 MACHINE_SCRIPT = (
-    f"docker ps -a --no-trunc --format '{PS_FORMAT}' && echo {GPU_MARK} && "
+    f"{PS_SCRIPT} && echo {GPU_MARK} && "
     "if p=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null) && "
     "m=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null); "
     "then echo \"procs $(printf '%s\\n' \"$p\" | grep -c .)\"; "
@@ -113,14 +131,23 @@ class Container:
     name: str
     running: bool
     paralon_type: str = ""
+    config_image: str = ""     # the image NAME when `image` is a bare id
+
+    @property
+    def image_ref(self):
+        """The image's name: Config.Image when `docker ps` showed a bare id."""
+        return (self.config_image or self.image).lower()
 
     @property
     def is_agent(self):
-        return AGENT_IMAGE in self.image.lower()
+        # A bare id that did not resolve (a read racing a removal, past
+        # RESOLVE_MAX rows): the agent's own container name still tells.
+        return AGENT_IMAGE in self.image_ref or (
+            self.name == AGENT_NAME and bool(BARE_ID_RE.match(self.image_ref)))
 
     @property
     def is_paralon(self):
-        return (self.image.lower().startswith(PARALON_IMAGE_PREFIX)
+        return (self.image_ref.startswith(PARALON_IMAGE_PREFIX)
                 or self.name.lower().startswith(PARALON_NAME_PREFIX)
                 or bool(self.paralon_type))
 
@@ -133,7 +160,7 @@ class MachineState:
     gpu_mem_mib: object = None
 
     def _idle(self, c, idle_images):
-        return any(c.image.lower().startswith(i.lower()) for i in idle_images)
+        return any(c.image_ref.startswith(i.lower()) for i in idle_images)
 
     def vast_running(self, idle_images=()):
         """Names of running Vast rental containers (C.<id>), not counting the
@@ -180,7 +207,23 @@ def parse_machine(text):
                 mem = int(v)
     if procs is None or mem is None:
         procs = mem = None
-    return MachineState(parse_ps(ps), procs, mem)
+    return MachineState(parse_containers(ps), procs, mem)
+
+
+def parse_containers(text):
+    """PS_SCRIPT's output: the `docker ps` rows, each bare-id row given the
+    image name `docker inspect` resolved for it."""
+    ps, _sep, img = text.partition(IMG_MARK)
+    names = {}
+    for line in img.splitlines():
+        cid, _, ref = line.strip().partition(" ")
+        if cid and ref.strip():
+            names[cid] = ref.strip()
+    out = parse_ps(ps)
+    for c in out:
+        if BARE_ID_RE.match(c.image.lower()) and c.id in names:
+            c.config_image = names[c.id]
+    return out
 
 
 def label_value(text):
@@ -352,7 +395,7 @@ class DockerHost:
         return res.stdout.strip()
 
     def containers(self):
-        return parse_ps(self._docker("ps", "-a", "--no-trunc", "--format", PS_FORMAT))
+        return parse_containers(self._exec(self._remote(PS_SCRIPT), "docker ps"))
 
     def machine_state(self):
         """Containers and GPU in one call (one ssh for a remote machine)."""

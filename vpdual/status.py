@@ -231,6 +231,7 @@ def pass_snapshot(ctl, cfg):
     shadow._rental_only_since = copy.deepcopy(ctl._rental_only_since)
     shadow._reclaim_agent = copy.deepcopy(ctl._reclaim_agent)
     shadow._tenant_last_seen = dict(ctl._tenant_last_seen)
+    shadow._idle_stop_spell = copy.deepcopy(ctl._idle_stop_spell)
     shadow._pass_gap = 0.0            # "next pass" follows this one at once
     return status_data(shadow, cfg, read=(ctl.last_read, ctl.last_read_error))
 

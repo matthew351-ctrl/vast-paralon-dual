@@ -215,6 +215,7 @@ class M5TenantHoldWarnsOnce(Base):
         c = self.ctl(v, p, d)
         c.poll()
         p.rented = False
+        p.available = False          # the node paused: nothing earns on either side
         d.containers_ = [x for x in d.containers_ if x.id != "r1"]
         d.add(*INFER)
         self.passes(c, 540, step=60)
@@ -741,3 +742,202 @@ class ApiReadingOnVastOutages(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- probe9 (review of 44506af / 26ea68f) ----------------------------------
+BARE = "sha256:" + "ab" * 32
+PLAIN_JOB = ("m1", "me/miner:2", "my-miner")
+
+
+class BareIdAgentIsNotATenant(Base):
+    """MED 1: the agent whose image tag moved shows a bare id in `docker ps`:
+    still the agent -- never a tenant, still STOPPED under a renter."""
+
+    def test_alone_it_unlists_nothing_and_stops_no_idle_job(self):
+        v, p, d = FakeVast(), FakeParalon(available=True), FakeDocker(agent=False)
+        d.add("agent1", BARE, "paralon-agent", True)
+        d.add(*PLAIN_JOB)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        c.cfg.idle_job_images = ["me/miner"]
+        self.passes(c, 180, step=60)
+        self.assertEqual(v.writes, [])
+        self.assertEqual(d.writes, [])
+        self.assertNotIn("tenant", self.said(c))
+
+    def test_stopped_under_a_vast_renter_as_the_agent(self):
+        v, p, d = FakeVast(running=1), FakeParalon(available=False), FakeDocker(agent=False)
+        d.add("agent1", BARE, "paralon-agent", True)
+        c = self.ctl(v, p, d)
+        c.poll()
+        self.assertEqual(d.writes, [("stop", ["agent1"])])     # a stop, not a kill
+
+    def test_resolved_by_config_image_whatever_its_name(self):
+        from vpdual.agent import IMG_MARK, agent_of, leftovers, parse_containers
+        text = (f"a1\t{BARE}\tagent-renamed\trunning\t\n"
+                "i1\t0123456789ab\tparalon-inference-x\trunning\tinference\n"
+                "j1\t" + "cd" * 32 + "\tmy-miner\trunning\t\n"
+                f"{IMG_MARK}\n"
+                "a1 ghcr.io/paraloncloud/agent:latest\n"
+                "j1 me/miner:2\n")
+        cs = parse_containers(text)
+        self.assertEqual(agent_of(cs).id, "a1")
+        self.assertEqual([c.id for c in leftovers(cs)], ["i1"])   # unresolved: its name
+        from vpdual.agent import MachineState
+        self.assertEqual([c.id for c in MachineState(cs).idle_jobs(["me/miner"])], ["j1"])
+        # a bare id under another name, unresolved: not the agent
+        self.assertIsNone(agent_of(parse_containers(f"x1\t{BARE}\tsomething\trunning\t\n")))
+
+    def test_the_machine_read_runs_one_inspect_only_for_bare_ids(self):
+        import os
+        import shutil
+        import stat
+        from vpdual.agent import DockerHost
+        if shutil.which("sh") is None:
+            self.skipTest("no sh")
+        bindir = os.path.join(self.tmp, "bin")
+        os.mkdir(bindir)
+        log = os.path.join(self.tmp, "inspect.log")
+        script = os.path.join(bindir, "docker")
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\n"
+                    "if [ \"$1\" = ps ]; then\n"
+                    f"  printf 'a1\\t{BARE}\\tparalon-agent-2\\trunning\\t\\n'\n"
+                    "  printf 'i1\\tvllm/vllm-openai:1\\tparalon-inference-x"
+                    "\\trunning\\tinference\\n'\n"
+                    "  exit 0; fi\n"
+                    f"if [ \"$1\" = inspect ]; then echo \"$4\" >> {log}; "
+                    "echo 'a1 ghcr.io/paraloncloud/agent:latest'; exit 0; fi\n"
+                    "exit 1\n")
+        os.chmod(script, os.stat(script).st_mode | stat.S_IEXEC)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = bindir + os.pathsep + old
+        try:
+            cs = DockerHost("local").containers()
+        finally:
+            os.environ["PATH"] = old
+        with open(log) as f:
+            self.assertEqual(f.read().split(), ["a1"])            # the bare-id row only
+        self.assertEqual([c.id for c in cs if c.is_agent], ["a1"])
+
+
+class TenantIdleStopBacksOff(Base):
+    """MED 2: a failing idle-job stop beside a tenant backs off 30 s doubling
+    to 10 min and warns ONCE a spell, after 4 attempts."""
+
+    def _ctl(self, v, p, d):
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        c.cfg.idle_job_images = ["me/miner"]
+        c.notifier.clock = lambda: self.now[0]
+        return c
+
+    def test_failing_vast_job_stop_two_hours(self):
+        v, p, d = FakeVast(), FakeParalon(available=True), FakeDocker()
+        d.add(*INFER)
+        d.add("c5", "me/miner:1", "C.555")          # a Vast default job
+        v.fail_instances = True
+        c = self._ctl(v, p, d)
+        self.passes(c, 7200, step=60)
+        warned = [m for m, _k in self.runner.calls if "idle" in m or "instances" in m]
+        self.assertEqual(len(warned), 1)
+        self.assertIn("after 4 stop attempts", warned[0])
+        self.assertLessEqual(v.instance_reads, 16)      # not one every pass (120)
+        self.assertGreaterEqual(v.instance_reads, 4)
+
+    def test_failing_docker_stop_backs_off_and_capped_at_10_min(self):
+        v, p, d = FakeVast(), FakeParalon(available=True), FakeDocker()
+        d.add(*INFER)
+        d.add(*PLAIN_JOB)
+        d.fail_write = True
+        c = self._ctl(v, p, d)
+        at = []
+        for _ in range(240):
+            self.now[0] += 15
+            n = len(d.writes)
+            c.poll()
+            if any(w == ("stop", ["m1"]) for w in d.writes[n:]):
+                at.append(self.now[0])
+        gaps = [b - a for a, b in zip(at, at[1:])]
+        self.assertEqual(gaps[:5], [30, 60, 120, 240, 480])
+        self.assertEqual(set(gaps[5:]), {600})
+        self.assertEqual(len(self.sent("still runs beside a Paralon tenant")), 1)
+        self.assertEqual(self.sent("idle job stop failed"), [])
+
+    def test_spell_clears_when_no_tenant_or_the_job_reads_stopped(self):
+        v, p, d = FakeVast(), FakeParalon(available=True), FakeDocker()
+        d.add(*INFER)
+        d.add(*PLAIN_JOB)
+        d.fail_write = True
+        c = self._ctl(v, p, d)
+        self.passes(c, 300, step=30)
+        self.assertGreater(c._idle_stop_spell[111]["n"], 1)
+        d.containers_ = [x for x in d.containers_ if x.id != "inf1"]
+        self.passes(c, 30, step=30)
+        self.assertNotIn(111, c._idle_stop_spell)          # no tenant: cleared
+        d.add(*INFER)
+        n = len(d.writes)
+        self.passes(c, 30, step=30)
+        self.assertIn(("stop", ["m1"]), d.writes[n:])      # a new spell tries at once
+        d.fail_write = False
+        for x in d.containers_:
+            if x.id == "m1":
+                x.running = False
+        self.passes(c, 30, step=30)
+        self.assertNotIn(111, c._idle_stop_spell)          # the job reads stopped
+
+    def test_under_a_paralon_rental_retried_every_pass(self):
+        v, p, d = FakeVast(), FakeParalon(available=False, rented=True), FakeDocker()
+        d.add(*RENTAL)
+        d.add(*PLAIN_JOB)
+        d.fail_write = True
+        c = self._ctl(v, p, d)
+        self.passes(c, 300, step=30)
+        self.assertEqual(d.writes.count(("stop", ["m1"])), 10)
+        self.assertNotIn(111, c._idle_stop_spell)
+
+
+class TenantIdleStopNotUnderStoredOrKilled(Base):
+    """LOW 3: no tenant stop beside a stored instance, nor for a tenant rule 1
+    killed in the same pass."""
+
+    def test_stored_instance(self):
+        v, p, d = FakeVast(resident=1), FakeParalon(available=False), FakeDocker()
+        d.add(*INFER)
+        d.add(*PLAIN_JOB)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        c.cfg.idle_job_images = ["me/miner"]
+        c.poll()
+        self.assertEqual(d.writes, [("stop", ["agent1"]), ("kill", ["inf1"])])
+
+    def test_a_tenant_killed_this_pass_is_no_tenant(self):
+        v, p, d = FakeVast(), FakeParalon(available=True), FakeDocker()
+        d.add(*INFER)
+        d.add(*PLAIN_JOB)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        c.cfg.idle_job_images = ["me/miner"]
+        m = c.cfg.machines[0]
+        c._killed_pass[111] = {"inf1"}
+        self.assertTrue(c._idle_job(m, d.machine_state(), False, False, None))
+        self.assertEqual(d.writes, [])
+        c._killed_pass.clear()
+        c._idle_job(m, d.machine_state(), False, False, None)
+        self.assertEqual(d.writes, [("stop", ["m1"])])
+
+
+class TenantHoldWarnsOnlyWhenNothingEarns(Base):
+    """LOW 4: the tenant-hold warning only while a relist is owed and the
+    node is not available on Paralon."""
+
+    def test_available_node_never_warns(self):
+        v, p, d = FakeVast(), FakeParalon(available=True), FakeDocker()
+        d.add(*INFER)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        self.passes(c, 3600, step=60)
+        self.assertEqual([w for w in v.writes if w[0] == "unlist"], [("unlist", 111)])
+        self.assertEqual(self.sent("Vast relist held"), [])
+
+    def test_no_relist_owed_never_warns(self):
+        v, p, d = FakeVast(listed=False), FakeParalon(available=False), FakeDocker()
+        d.add(*INFER)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        self.passes(c, 3600, step=60)
+        self.assertEqual(self.sent("Vast relist held"), [])

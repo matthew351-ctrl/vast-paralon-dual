@@ -140,6 +140,16 @@ BURST_S = 240
 # instances` for this long while its container winds down (passes can run
 # every 5 s in a burst).
 IDLE_STOP_WAIT_S = 60
+# The idle job's stop beside a Paralon TENANT (STOP_OURS, the fleet's W-459
+# r3) backs off when the job still runs: 30 s, 60 s, 120 s ... capped at 10
+# min between attempts, and ONE warning a spell once it still runs after
+# IDLE_STOP_WARN_AFTER attempts -- an inference worker's whole life is no
+# notification every 10 min. The spell clears once the job reads stopped or
+# no tenant remains. (Under a Paralon RENTAL the stop is retried every pass:
+# the renter shares the GPU with it.)
+IDLE_STOP_BACKOFF_S = 30
+IDLE_STOP_BACKOFF_MAX_S = 600
+IDLE_STOP_WARN_AFTER = 4
 # v0.7.0: a Vast relist still not showing after this many passes is retried
 # only every RELIST_BACKOFF_S (Vast refuses some listings with exit 0).
 RELIST_FAST_TRIES = 5
@@ -242,6 +252,10 @@ class Controller:
         self.burst_until = 0.0
         self._jupyter_refresh = {}    # machine id -> (last start, running thread)
         self._idle_stop_sent = {}     # machine id -> when `stop instance` was sent
+        # machine id -> the idle job's stop beside a tenant {"n", "next", "warned"}
+        self._idle_stop_spell = {}
+        # machine id -> ids of the containers rule 1 killed in this pass
+        self._killed_pass = {}
         # The agent's start (in memory: a restart starts the settle again):
         # machine id -> (free since, last free pass, free passes in the run);
         # machine id -> the start
@@ -448,6 +462,7 @@ class Controller:
         # The agent's start settle counts consecutive free passes of this
         # machine: a pass that does not reach the agent's start is not one.
         prev_free = self._agent_free.pop(m.vast_machine_id, None)
+        self._killed_pass.pop(m.vast_machine_id, None)
         if mode not in MODES:
             return False
         if vm is None or isinstance(vm, VastError):
@@ -603,13 +618,16 @@ class Controller:
             # AFTER the Vast relist above: a restarted idle job can never hold
             # the relist back (and gpu_free counts the idle job as free anyway).
             ok = self._idle_job(m, machine, paralon_rented, vast_renter,
-                                handback_block) and ok
+                                handback_block, stored) and ok
             self._pin_jupyter(m)
             self._refresh_jupyter(m, machine)
         # A tenant hold can last hours (an inference worker) and its settle
         # names its end: no fast passes for it, only for the GPU-free wait.
         vast_held = bool(vast_block) and not vast_off and not vm.listed
-        self._warn_tenant_hold(m, tenant_off or (vast_held and vast_block == tenant_block),
+        # Only while a relist is owed and Paralon is not taking work either:
+        # a tenant on an AVAILABLE node is Paralon's work, however long.
+        self._warn_tenant_hold(m, (tenant_off or (vast_held and vast_block == tenant_block))
+                               and st["took_off"]["vast"] and not paralon_up,
                                tenant_block)
         self._track_recovery(m, bool(agent_renter), node,
                              vast_held and vast_block != tenant_block)
@@ -1132,9 +1150,14 @@ class Controller:
         # watches die; then the leftovers are KILLED at once -- the
         # inference worker ignores SIGTERM and holds ~20 GB of the
         # renter's GPU memory for as long as a stop would wait.
-        ok = all([self._docker_write(m, verb, arg, control=control
-                                     if verb != "kill" else None)
-                  for verb, arg in steps]) and ok
+        done = []
+        for verb, arg in steps:
+            done.append(self._docker_write(m, verb, arg, control=control
+                                           if verb != "kill" else None))
+            if verb == "kill" and done[-1]:
+                # gone for the rest of this pass: no tenant for the idle job
+                self._killed_pass.setdefault(m.vast_machine_id, set()).update(arg)
+        ok = all(done) and ok
         if start is not None:
             ok = start() and ok
         if api_rented:
@@ -1216,7 +1239,8 @@ class Controller:
         """v0.8.0: the machine's AgentControl (docker | systemd | none)."""
         return agent_control(m, self.docker)
 
-    def _docker_write(self, m, verb, arg, what="Paralon agent", control=None):
+    def _docker_write(self, m, verb, arg, what="Paralon agent", control=None,
+                      notify=True):
         """A Docker write on the machine; with `control`, the agent's own
         stop / start through it (arg = the agent)."""
         if self.writes_off:
@@ -1229,33 +1253,70 @@ class Controller:
                 {"stop": host.stop, "kill": host.kill, "start": host.start}[verb](arg)
         except AgentError as exc:
             self._decide(m, f"{what} {verb} failed, will retry: {exc}",
-                         logging.WARNING)
+                         logging.WARNING, notify=notify)
             return False
         return True
 
     # -- the host's idle job (v0.5.0) ------------------------------------
-    def _idle_job(self, m, machine, paralon_rented, vast_renter, handback_block):
+    def _idle_job(self, m, machine, paralon_rented, vast_renter, handback_block,
+                  stored=0):
         """The host's idle job never runs under a Paralon rental, nor beside a
-        Paralon tenant: stopped while one runs (and no Vast renter), started
-        again -- only what this tool stopped -- once it is over (a tenant's
-        settle too) and the GPU is free."""
+        Paralon tenant: stopped while one runs (and no Vast renter, running
+        or stored), started again -- only what this tool stopped -- once it
+        is over (a tenant's settle too) and the GPU is free."""
         if not self.cfg.idle_job_images or machine is None:
             return True
+        mid = m.vast_machine_id
         if paralon_rented and not vast_renter:
+            self._idle_stop_spell.pop(mid, None)
             return self._stop_idle_job(m, machine)
         # STOP_OURS (the fleet's W-459): a Paralon tenant running beside it
-        # stops it too; its restart is held by the tenant and its settle.
-        tenants = leftovers(machine.containers)
-        if tenants and not vast_renter and machine.idle_jobs(self.cfg.idle_job_images):
-            return self._stop_idle_job(
-                m, machine, f"Paralon container {', '.join(c.name for c in tenants)} "
-                "running (a tenant whatever the API says)")
+        # stops it too; its restart is held by the tenant and its settle. Not
+        # a tenant rule 1 killed in this pass.
+        killed = self._killed_pass.get(mid, ())
+        tenants = [c for c in leftovers(machine.containers) if c.id not in killed]
+        if (tenants and not vast_renter and not stored
+                and machine.idle_jobs(self.cfg.idle_job_images)):
+            return self._tenant_stop_idle_job(m, machine, tenants)
+        self._idle_stop_spell.pop(mid, None)    # the job reads stopped, or no tenant
         if not self.mstate(m)["idle_job"] or paralon_rented or vast_renter:
             return True               # nothing owed, or the GPU is not ours to give
         if handback_block:
             self._decide(m, f"hold: not starting the host's idle job yet -- {handback_block}")
             return True
         return self._start_idle_job(m, machine)
+
+    def _tenant_stop_idle_job(self, m, machine, tenants):
+        """The idle job's stop beside a tenant, in a spell: attempts back off
+        IDLE_STOP_BACKOFF_S doubling to IDLE_STOP_BACKOFF_MAX_S; their
+        failures are logged, and ONE warning goes out once the job still runs
+        after IDLE_STOP_WARN_AFTER attempts."""
+        mid, now = m.vast_machine_id, self.clock()
+        names = ", ".join(c.name for c in machine.idle_jobs(self.cfg.idle_job_images))
+        spell = self._idle_stop_spell.get(mid)
+        if spell is not None and spell["next"] - now > IDLE_STOP_BACKOFF_MAX_S:
+            spell["next"] = now               # the clock stepped back
+        if spell is not None and now < spell["next"]:
+            self._decide(m, f"hold: the host's idle job ({names}) still runs beside a "
+                         f"Paralon tenant after {spell['n']} stop attempt(s); the next "
+                         f"after a {spell['wait']:.0f} s back-off")
+            return True
+        if spell is None:
+            spell = self._idle_stop_spell[mid] = {"n": 0, "next": now, "wait": 0.0,
+                                                  "warned": False}
+        if spell["n"] >= IDLE_STOP_WARN_AFTER and not spell["warned"]:
+            spell["warned"] = True
+            self._decide(m, f"the host's idle job ({names}) still runs beside a Paralon "
+                         f"tenant after {spell['n']} stop attempts (see the log); "
+                         f"retried every {IDLE_STOP_BACKOFF_MAX_S // 60} min at most",
+                         logging.WARNING)
+        spell["n"] += 1
+        spell["wait"] = float(min(IDLE_STOP_BACKOFF_S * 2 ** (spell["n"] - 1),
+                                  IDLE_STOP_BACKOFF_MAX_S))
+        spell["next"] = now + spell["wait"]
+        return self._stop_idle_job(
+            m, machine, f"Paralon container {', '.join(c.name for c in tenants)} "
+            "running (a tenant whatever the API says)", notify=False)
 
     def _idle_instance(self, m, inst):
         """An instance on the host's account that is this machine's idle job:
@@ -1273,22 +1334,24 @@ class Controller:
             owed.append({"kind": kind, "id": ident, "name": name})
         self._save()                  # the owed start is on disk before the stop
 
-    def _stop_idle_job(self, m, machine, why="Paralon rental running"):
+    def _stop_idle_job(self, m, machine, why="Paralon rental running", notify=True):
         running = machine.idle_jobs(self.cfg.idle_job_images)
         ok = True
         if any(VAST_NAME_RE.match(c.name) for c in running):
             ok = self._stop_vast_idle_job(m, [c.name for c in running
-                                              if VAST_NAME_RE.match(c.name)], why)
+                                              if VAST_NAME_RE.match(c.name)], why,
+                                          notify)
         for c in running:
             if VAST_NAME_RE.match(c.name):
                 continue
             self._decide(m, f"{why}: stop the host's idle job "
                          f"(container {c.name})")
             self._owe_idle(m, "docker", c.id, c.name)
-            ok = self._docker_write(m, "stop", [c.id], what="idle job") and ok
+            ok = self._docker_write(m, "stop", [c.id], what="idle job",
+                                    notify=notify) and ok
         return ok
 
-    def _stop_vast_idle_job(self, m, names, why="Paralon rental running"):
+    def _stop_vast_idle_job(self, m, names, why="Paralon rental running", notify=True):
         """A Vast DEFAULT JOB: stopped through Vast. `docker stop` is not
         enough -- Vast's daemon restarts a job it believes should run."""
         now = self.clock()
@@ -1299,8 +1362,8 @@ class Controller:
             insts = self.vast.read_instances()
         except VastError as exc:
             self._decide(m, "cannot read Vast instances to stop the host's idle "
-                         f"job ({', '.join(names)}): {exc}; retried next pass",
-                         logging.WARNING)
+                         f"job ({', '.join(names)}): {exc}; retried",
+                         logging.WARNING, notify=notify)
             return False
         jobs = [i for i in insts if self._idle_instance(m, i)]
         if not jobs:
@@ -1308,7 +1371,7 @@ class Controller:
                 m, f"the host's idle job ({', '.join(names)}) is a Vast instance, but "
                 "`vastai show instances` lists none on this machine with an "
                 "idle_job_images image: cannot stop it, and the Paralon renter "
-                "shares the GPU with it", logging.WARNING)
+                "shares the GPU with it", logging.WARNING, notify=notify)
             return False
         to_stop = [i for i in jobs if i.get("intended_status") == "running"]
         if not to_stop:
@@ -1329,7 +1392,7 @@ class Controller:
                 self.vast.stop_instance(iid)
             except VastError as exc:
                 self._decide(m, f"idle job stop failed, will retry: {exc}",
-                             logging.WARNING)
+                             logging.WARNING, notify=notify)
                 ok = False
                 continue
             self._idle_stop_sent[m.vast_machine_id] = now
