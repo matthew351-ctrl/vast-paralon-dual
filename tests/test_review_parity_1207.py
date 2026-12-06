@@ -7,7 +7,8 @@ import unittest
 
 from vpdual import notify
 from vpdual.engine import (AGENT_START_BACKOFF_MAX_S, AGENT_START_RETRY_S,
-                           RENTAL_ONLY_HOLD_S, TENANT_SETTLE_S, Controller)
+                           RECLAIM_AGENT_WARN_S, RENTAL_ONLY_HOLD_S, TENANT_SETTLE_S,
+                           Controller)
 from vpdual.state import StateStore, _clean
 from vpdual.status import pass_snapshot
 
@@ -596,6 +597,124 @@ class NodeMissingReadsTheMachineOnce(Base):
             c.poll()
         self.assertEqual(d.machine_reads - before, 1)
         self.assertEqual(lists(v), [])
+
+
+# -- last check (probe7) --------------------------------------------------------
+class OrphanLagThenTheApiReadsRented(Base):
+    """(ii): the cap stopped the agent while the API lagged; the API then
+    reads the node rented beside the Vast renter -- the agent this tool
+    stopped is started ONCE to run the reclaim."""
+
+    def capped(self):
+        v, p, d = FakeVast(running=1), FakeParalon(available=False), FakeDocker()
+        d.add(*RENTAL).add(*VAST_C)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        c.poll()
+        with self.assertLogs("vpdual", "WARNING"):
+            self.passes(c, 240, step=30)
+        self.assertEqual(d.writes, [("stop", ["agent1"])])
+        return c, v, p, d
+
+    def test_started_once_for_the_reclaim_and_warns_if_it_lingers(self):
+        c, v, p, d = self.capped()
+        p.rented = True
+        self.now[0] += 30
+        c.poll()
+        self.assertIn(("reclaim", "node-1"), p.writes)
+        self.assertEqual(d.writes[-1], ("start", "agent1"))
+        self.assertIn("once, to run the reclaim", self.said(c))
+        d.add(*SIDE)                                 # the agent's own container
+        self.now[0] += 30
+        c.poll()
+        self.assertEqual(d.writes[-1], ("kill", ["s1"]))   # still killed
+        self.assertIn("stays up until the Paralon rental ends", self.said(c))
+        d.get("agent1").running = False              # down again: no second start
+        with self.assertLogs("vpdual", "WARNING"):
+            self.passes(c, RECLAIM_AGENT_WARN_S, step=30)
+        self.assertEqual(d.writes.count(START), 1)
+        self.assertEqual(len(self.sent("still on the API")), 1)
+        p.rented = False                             # the rental ends: a new one may start it
+        d.containers_ = [x for x in d.containers_ if x.id != "r1"]
+        d.get("agent1").running = True
+        self.now[0] += 30
+        c.poll()
+        self.assertEqual(d.writes[-1], ("stop", ["agent1"]))   # stopped beside the renter
+
+    def test_a_failed_start_warns(self):
+        c, v, p, d = self.capped()
+        p.rented = True
+        d.fail_write = True
+        self.now[0] += 30
+        with self.assertLogs("vpdual", "WARNING"):
+            c.poll()
+        self.assertEqual(len(self.sent("start for the reclaim failed")), 1)
+        d.fail_write = False
+        self.passes(c, 120, step=30)
+        self.assertEqual(d.writes.count(START), 1)            # once per rental
+
+    def test_not_for_an_agent_this_tool_did_not_stop(self):
+        v, p, d = FakeVast(running=1), FakeParalon(available=False, rented=True), \
+            FakeDocker(agent_running=False)
+        d.add(*RENTAL).add(*VAST_C)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        self.passes(c, 120, step=30)
+        self.assertNotIn(START, d.writes)
+
+
+class OrphanVerdictBelongsToItsContainer(Base):
+    def test_a_new_rental_container_is_not_inherited(self):
+        v, p, d = FakeVast(running=1), FakeParalon(available=False), FakeDocker()
+        d.add(*RENTAL).add(*VAST_C)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        c.poll()
+        with self.assertLogs("vpdual", "WARNING"):
+            self.passes(c, 240, step=30)
+        self.assertEqual(d.writes, [("stop", ["agent1"])])
+        p.fail_read = True                           # (i) as built: still an orphan
+        d.get("agent1").running = True
+        self.now[0] += 30
+        with self.assertLogs("vpdual", "WARNING"):
+            c.poll()
+        self.assertEqual(d.writes.count(("stop", ["agent1"])), 2)
+        p.fail_read = False
+        d.containers_ = [x for x in d.containers_ if x.id != "r1"]
+        d.add("r2", "ghcr.io/paraloncloud/jupyter:latest", "jupyter-def", True, "rental")
+        d.get("agent1").running = True
+        self.passes(c, RENTAL_ONLY_HOLD_S - 30, step=30)
+        self.assertEqual(d.writes.count(("stop", ["agent1"])), 2)   # a fresh 3 min
+
+
+class ApiReadingOnVastOutages(Base):
+    def orphan(self):
+        v, p, d = FakeVast(running=1), FakeParalon(available=False), FakeDocker()
+        d.add(*RENTAL).add(*VAST_C)
+        return v, p, d
+
+    def test_machine_missing_from_vasts_read_uses_this_passs_node(self):
+        v, p, d = self.orphan()
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        del v.machines[111]
+        with self.assertLogs("vpdual", "WARNING"):
+            self.passes(c, 240, step=30)
+        self.assertEqual(d.writes, [("stop", ["agent1"])])   # the API read: no rental
+
+    def test_whole_vast_read_failing_uses_a_fresh_cached_node(self):
+        v, p, d = self.orphan()
+        p.nodes_age = lambda: 30.0
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        v.fail_read = True
+        with self.assertLogs("vpdual", "WARNING"):
+            self.passes(c, 240, step=30)
+        self.assertEqual(d.writes, [("stop", ["agent1"])])
+
+    def test_a_stale_cached_node_is_an_unknown_api(self):
+        v, p, d = self.orphan()
+        p.nodes_age = lambda: 600.0
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        v.fail_read = True
+        with self.assertLogs("vpdual", "WARNING"):
+            self.passes(c, 600, step=30)
+        self.assertEqual(d.writes, [])
 
 
 if __name__ == "__main__":

@@ -421,15 +421,23 @@ read holds on its own.
    running Vast renter, counted only while the API is read and showing no
    rental: such a container is then taken as an orphan, the agent is
    stopped and one warning is sent; while the API cannot be read, a rental
-   container counts as rented); it is stopped once the rental has ended. Its other containers are killed even then, whatever the API says
-   of the node, and with `agent_control: none` too (the agent itself is
-   left alone there).
+   container counts as rented, and a different rental container starts a
+   fresh 3 minutes). If the API then reads the node rented beside the Vast
+   renter and this tool had stopped the agent, it is started once for that
+   rental, after the reclaim is sent, to run the reclaim (one warning if the
+   start fails or the rental is still there 5 minutes later). The agent is
+   stopped once the rental has ended. Its other containers are killed even
+   then, whatever the API says of the node, and with `agent_control: none`
+   too (the agent itself is left alone there).
    **This machine half needs no API**: on a pass that cannot read Vast or
    Paralon, or cannot find the node, a running Vast renter the machine
    shows (a `C.<id>` container, or Vast's running count when Vast was read)
    still gets the agent stopped and its containers killed; the Paralon
    pause and the reclaim wait for the API (a fix in Unreleased: before,
-   such a pass did nothing).
+   such a pass did nothing). When Vast fails, whether Paralon is rented is
+   taken from this pass's `GET /nodes`, or from the client's last reading
+   if it is within `paralon_min_get_interval_s` + `poll_interval_s`; with
+   neither, the API counts as unknown.
    A Paralon rental's container and Vast's containers are never touched. If
    Docker restarts and brings the agent back during the rental, the next pass
    stops it again.

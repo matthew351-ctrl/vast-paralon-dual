@@ -149,6 +149,11 @@ TENANT_SEEN_SAVE_S = 60
 # A Paralon rental CONTAINER with no rental on the API keeps the agent up
 # beside a running Vast renter (the API lags the container) this long at most.
 RENTAL_ONLY_HOLD_S = 180
+# The agent this tool stopped is started ONCE per Paralon rental to run its
+# reclaim when the API reads the node rented beside a running Vast renter; a
+# rental still there this long after (the 2-minute notice plus a margin)
+# warns once.
+RECLAIM_AGENT_WARN_S = 300
 # THE AGENT'S START (the fleet's W-460). The agent mounts docker.sock and asks
 # for every GPU, so a start beside a renter reaches the renter. It is started
 # only once the machine has read free (no Vast renter, the GPU free) on
@@ -173,6 +178,14 @@ AGENT_START_HOLD_S = 600
 # 10-minute figure for both).
 AGENT_START_STUCK_S = 600
 TENANT_HOLD_WARN_S = 600
+
+
+def _rental_ids(machine):
+    """The ids of the Paralon rental containers running on the machine
+    ([] when it was not read)."""
+    if machine is None:
+        return []
+    return [c.id for c in machine.containers if c.running and c.paralon_type == RENTAL]
 
 
 def _hms(ts):
@@ -244,6 +257,9 @@ class Controller:
         # machine id -> [since, warned]: only a rental CONTAINER (no API
         # rental) keeps the agent up beside a running Vast renter
         self._rental_only_since = {}
+        # machine id -> {"at", "warned"}: the agent started once to run the
+        # reclaim of the rental the API reads now (cleared once it reads none)
+        self._reclaim_agent = {}
 
     # -- bookkeeping ---------------------------------------------------
     @property
@@ -404,8 +420,9 @@ class Controller:
                 self._agent_free.pop(m.vast_machine_id, None)   # no fresh read: not a free pass
                 self._decide(m, f"hold: {side} unreadable ({exc})",
                              logging.WARNING)
-                self._rule1_on_the_machine(m, (vms or {}).get(m.vast_machine_id),
-                                           f"{side} unreadable", api_rented=None)
+                self._rule1_on_the_machine(
+                    m, (vms or {}).get(m.vast_machine_id), f"{side} unreadable",
+                    api_rented=self._cached_rented(m) if side == "Vast" else None)
             self._save()
             return False
         return self.apply(data, active)
@@ -432,12 +449,14 @@ class Controller:
             why = vm or "not found in your Vast account"
             self._decide(m, f"hold: Vast machine unreadable ({why})",
                          logging.WARNING)
+            # Paralon WAS read this pass: no node means no rental on it
             self._rule1_on_the_machine(m, None, "the Vast machine unreadable",
-                                       api_rented=None)
+                                       api_rented=bool(node and node.rented))
             return False
         if node is None:
             machine = self._read_machine(m) if m.paralon_agent else None
             # the API was read and has no such node: no rental on it
+            self._reclaim_agent.pop(m.vast_machine_id, None)
             self._rule1_on_the_machine(m, vm, "the Paralon node not in GET /nodes",
                                        api_rented=False, machine=machine,
                                        read_tried=bool(m.paralon_agent))
@@ -544,6 +563,8 @@ class Controller:
         elif not node.rented and st["reclaim_sent_at"] is not None:
             st["reclaim_sent_at"] = None
             self._dirty = True
+        if not node.rented:
+            self._reclaim_agent.pop(m.vast_machine_id, None)
         ok = self._side(m, "vast", want_off=vast_off, is_up=vm.listed,
                         force_up=(mode == "vast"), vm=vm, block=vast_block) and ok
         # For the agent a STORED instance is a renter too: it can resume onto
@@ -554,7 +575,8 @@ class Controller:
         if m.paralon_agent:
             ok = self._agent(m, agent_renter, node, machine, prev_free,
                              rented=self._agent_rented(m, rentals, node.rented,
-                                                       vast_renter),
+                                                       vast_renter,
+                                                       _rental_ids(machine)),
                              stored_only=not vast_renter) and ok
             # AFTER the Vast relist above: a restarted idle job can never hold
             # the relist back (and gpu_free counts the idle job as free anyway).
@@ -593,25 +615,41 @@ class Controller:
         rentals = machine.paralon_rentals()
         self._agent_under_renter(
             m, f"Vast renter running ({why}: rule 1 on the machine alone)",
-            self._agent_rented(m, rentals, api_rented, True), machine.containers,
-            self._control(m))
+            self._agent_rented(m, rentals, api_rented, True, _rental_ids(machine)),
+            machine.containers, self._control(m), api_rented=api_rented is True)
 
-    def _agent_rented(self, m, rentals, api_rented, running_renter):
+    def _cached_rented(self, m):
+        """The node's `rented` from the Paralon client's last GOOD GET /nodes
+        when that reading is within the slow read cadence
+        (paralon_min_get_interval_s + poll_interval_s); else None. No call."""
+        age = getattr(self.paralon, "nodes_age", lambda: None)()
+        slow = self.cfg.paralon_min_get_interval_s + self.cfg.poll_interval_s
+        if age is None or age > slow:
+            return None
+        node = self.paralon.cached_node(m.paralon_node_id)
+        return bool(node is not None and node.rented)
+
+    def _agent_rented(self, m, rentals, api_rented, running_renter, ids=()):
         """Is Paralon rented, for the agent's stop? The API, or a rental
         container on the machine -- but a container alone keeps the agent up
         beside a RUNNING Vast renter for RENTAL_ONLY_HOLD_S at most, counted
         only over consecutive passes whose API read shows no rental: then it
         is an orphan (one warning) and the agent is stopped. `api_rented`
         None (Paralon's API unread): the container counts as rented and the
-        count neither starts nor advances."""
+        count neither starts nor advances. `ids`: the rental containers' ids
+        -- the count and an orphan verdict belong to those containers; a
+        different one starts afresh."""
         mid = m.vast_machine_id
         if api_rented or not rentals or not running_renter:
             self._rental_only_since.pop(mid, None)
             return bool(api_rented or rentals)
         now = self.clock()
         # {"counted": s, "last": the last counted pass or None, "warned"}
-        hold = self._rental_only_since.setdefault(
-            mid, {"counted": 0.0, "last": None, "warned": False})
+        key = sorted(ids)
+        hold = self._rental_only_since.get(mid)
+        if hold is None or hold["ids"] != key:
+            hold = self._rental_only_since[mid] = {
+                "counted": 0.0, "last": None, "warned": False, "ids": key}
         if api_rented is None:
             hold["last"] = None       # an outage pass: not counted, and a gap
             return hold["counted"] < RENTAL_ONLY_HOLD_S
@@ -937,7 +975,8 @@ class Controller:
         if renter:
             return self._agent_under_renter(
                 m, renter, node.rented if rented is None else rented,
-                containers, control, stored_only)
+                containers, control, stored_only,
+                api_rented=bool(node.rented) and not stored_only)
         try:
             agent = control.agent(containers)
         except AgentError as exc:
@@ -1018,13 +1057,16 @@ class Controller:
         return True
 
     def _agent_under_renter(self, m, renter, rented, containers, control,
-                            stored_only=False):
+                            stored_only=False, api_rented=False):
         """Stop the agent (unless a Paralon rental runs: it runs the reclaim),
         then KILL the containers it started, whatever the API says of the
         node and whatever agent_control is: they take the renter's GPU. A
         stored-only instance beside a live Paralon rental kills nothing: no
         renter's process is on the GPU yet, and the rental's own sidecars
-        are among those containers (a resume is rule 1 for a running one)."""
+        are among those containers (a resume is rule 1 for a running one).
+        `api_rented`: Paralon's API itself reads the node rented beside a
+        running Vast renter: an agent THIS tool stopped is started once for
+        that rental, to run the reclaim (_reclaim_start)."""
         flags = self.mstate(m)["took_off"]
         extra = [] if stored_only and rented else leftovers(containers)
         names = ", ".join(c.name for c in extra)
@@ -1050,6 +1092,10 @@ class Controller:
                         flags["agent"] = True
                         self._save()  # the owed start is on disk first
                     steps.append(("stop", agent))
+        start = None
+        if (control.managed and api_rented and agent is not None
+                and not agent.running):
+            start = self._reclaim_start(m, agent, flags)
         if extra and not steps:
             self._decide(m, f"{renter}: stop Paralon's containers ({names})")
         if extra:
@@ -1058,9 +1104,51 @@ class Controller:
         # watches die; then the leftovers are KILLED at once -- the
         # inference worker ignores SIGTERM and holds ~20 GB of the
         # renter's GPU memory for as long as a stop would wait.
-        return all([self._docker_write(m, verb, arg, control=control
-                                       if verb != "kill" else None)
-                    for verb, arg in steps]) and ok
+        ok = all([self._docker_write(m, verb, arg, control=control
+                                     if verb != "kill" else None)
+                  for verb, arg in steps]) and ok
+        if start is not None:
+            ok = start() and ok
+        if api_rented:
+            self._warn_reclaim_slow(m)
+        return ok
+
+    def _reclaim_start(self, m, agent, flags):
+        """The start for a reclaim, or None: only for an agent this tool
+        stopped, only after the reclaim was sent, and only ONCE per rental
+        (the mark clears when the API reads no rental)."""
+        mid = m.vast_machine_id
+        if (not flags["agent"] or mid in self._reclaim_agent
+                or self.mstate(m)["reclaim_sent_at"] is None):
+            return None
+        self._reclaim_agent[mid] = {"at": self.clock(), "warned": False}
+        self._decide(m, "Paralon's API reads the node rented beside a Vast renter: "
+                     "start the Paralon agent this tool stopped, once, to run the "
+                     "reclaim (its other containers are still killed)")
+
+        def start():
+            if self.writes_off:
+                return True
+            try:
+                self._control(m).start(agent)
+            except AgentError as exc:
+                self._decide(m, f"Paralon agent start for the reclaim failed ({exc}); "
+                             "the Paralon rental cannot be reclaimed on the machine "
+                             "and shares the GPU with the Vast renter", logging.WARNING)
+                return False
+            return True
+        return start
+
+    def _warn_reclaim_slow(self, m):
+        mark = self._reclaim_agent.get(m.vast_machine_id)
+        if (mark is None or mark["warned"]
+                or self.clock() - mark["at"] < RECLAIM_AGENT_WARN_S):
+            return
+        mark["warned"] = True
+        self._decide(m, f"the Paralon rental is still on the API {RECLAIM_AGENT_WARN_S // 60} "
+                     "min after the agent was started to run its reclaim, beside a "
+                     "Vast renter: check the node in the Paralon dashboard",
+                     logging.WARNING)
 
     def _no_agent(self, m):
         what = (f"unit {m.paralon_agent_unit}" if m.agent_control == "systemd"
