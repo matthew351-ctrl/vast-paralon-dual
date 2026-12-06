@@ -6,7 +6,31 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
 (`available`) and `POST /nodes/{id}/reclaim`, on
 `https://paraloncloud.com/api/v1`.
 
-## Unreleased
+## 0.10.0 — 2026-12-07
+
+Renter safety in dual mode. A Paralon tenant now takes the machine off
+Vast for the length of its rental, nothing of ours runs beside it, and
+the Paralon agent stays off under a Vast renter even while an API read
+fails. No change to the config format; `GET /api/status` only gains
+fields (`paralon.online`, `paralon.read_at`, `paralon_read_slow_s`,
+`paralon_read_stale_s`), none removed or renamed.
+
+Upgrade notes:
+- **Dual mode now unlists Vast while a Paralon tenant is on the machine**
+  (a Paralon rental, or any Paralon container such as inference) and
+  relists it 300 s after the tenant leaves. Earlier releases only held
+  back a relist and left an already-listed machine on Vast, where a Vast
+  renter could land beside the Paralon workload. A machine with a running
+  or stored Vast instance is never unlisted.
+- **This reverses 0.5.0's "ignore Paralon leftovers" choice.** A
+  leftover Paralon container held VRAM on a dual-listed machine, Vast's
+  bandwidth test failed with cudaMalloc, and the machine was delisted.
+  The relist now waits for the machine to be clear, whatever the API
+  says, with a 180 s cap on a hold seen only from a rental container.
+- **Your idle job is stopped beside a Paralon tenant** and restarted
+  after the same settle. A failed stop backs off (30 s up to 10 min) and
+  warns once a spell.
+
 
 - **The host's idle job is stopped beside a Paralon tenant.** Until now a
   Paralon container other than the agent and a rental only held the idle
