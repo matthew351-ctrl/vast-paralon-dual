@@ -66,8 +66,9 @@ Mode rules:
               v0.5.0 let those run beside the relist).
 
 The host's idle job (`idle_job_images`, machines with `paralon_agent`): it
-never runs under a Paralon rental (v0.5.0). While one runs (and no Vast
-renter), the idle job is stopped -- a Vast default job through Vast (`vastai
+never runs under a Paralon rental (v0.5.0), nor beside a Paralon tenant
+(Unreleased: the fleet's STOP_OURS). While one runs (and no Vast renter),
+the idle job is stopped -- a Vast default job through Vast (`vastai
 stop instance`; a plain `docker stop` would be undone by Vast's daemon), a
 plain container with `docker stop` -- and started again once the rental is
 over and the GPU free, in the same pass AFTER the Vast relist. Only what this
@@ -1234,13 +1235,21 @@ class Controller:
 
     # -- the host's idle job (v0.5.0) ------------------------------------
     def _idle_job(self, m, machine, paralon_rented, vast_renter, handback_block):
-        """The host's idle job never runs under a Paralon rental: stopped while
-        one runs (and no Vast renter), started again -- only what this tool
-        stopped -- once the rental is over and the GPU is free."""
+        """The host's idle job never runs under a Paralon rental, nor beside a
+        Paralon tenant: stopped while one runs (and no Vast renter), started
+        again -- only what this tool stopped -- once it is over (a tenant's
+        settle too) and the GPU is free."""
         if not self.cfg.idle_job_images or machine is None:
             return True
         if paralon_rented and not vast_renter:
             return self._stop_idle_job(m, machine)
+        # STOP_OURS (the fleet's W-459): a Paralon tenant running beside it
+        # stops it too; its restart is held by the tenant and its settle.
+        tenants = leftovers(machine.containers)
+        if tenants and not vast_renter and machine.idle_jobs(self.cfg.idle_job_images):
+            return self._stop_idle_job(
+                m, machine, f"Paralon container {', '.join(c.name for c in tenants)} "
+                "running (a tenant whatever the API says)")
         if not self.mstate(m)["idle_job"] or paralon_rented or vast_renter:
             return True               # nothing owed, or the GPU is not ours to give
         if handback_block:
@@ -1264,22 +1273,22 @@ class Controller:
             owed.append({"kind": kind, "id": ident, "name": name})
         self._save()                  # the owed start is on disk before the stop
 
-    def _stop_idle_job(self, m, machine):
+    def _stop_idle_job(self, m, machine, why="Paralon rental running"):
         running = machine.idle_jobs(self.cfg.idle_job_images)
         ok = True
         if any(VAST_NAME_RE.match(c.name) for c in running):
             ok = self._stop_vast_idle_job(m, [c.name for c in running
-                                              if VAST_NAME_RE.match(c.name)])
+                                              if VAST_NAME_RE.match(c.name)], why)
         for c in running:
             if VAST_NAME_RE.match(c.name):
                 continue
-            self._decide(m, f"Paralon rental running: stop the host's idle job "
+            self._decide(m, f"{why}: stop the host's idle job "
                          f"(container {c.name})")
             self._owe_idle(m, "docker", c.id, c.name)
             ok = self._docker_write(m, "stop", [c.id], what="idle job") and ok
         return ok
 
-    def _stop_vast_idle_job(self, m, names):
+    def _stop_vast_idle_job(self, m, names, why="Paralon rental running"):
         """A Vast DEFAULT JOB: stopped through Vast. `docker stop` is not
         enough -- Vast's daemon restarts a job it believes should run."""
         now = self.clock()
@@ -1311,7 +1320,7 @@ class Controller:
         ok = True
         for inst in to_stop:
             iid = int(inst["id"])
-            self._decide(m, f"Paralon rental running: stop the host's idle job "
+            self._decide(m, f"{why}: stop the host's idle job "
                          f"(Vast instance {iid}) through Vast")
             self._owe_idle(m, "vast", iid, f"C.{iid}")
             if self.writes_off:

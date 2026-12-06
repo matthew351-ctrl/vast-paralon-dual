@@ -8,6 +8,15 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
 
 ## Unreleased
 
+- **The host's idle job is stopped beside a Paralon tenant.** Until now a
+  Paralon container other than the agent and a rental only held the idle
+  job's restart; one already running beside it kept running. It is now
+  stopped through the same path as under a Paralon rental (a Vast default
+  job through `vastai stop instance`, a plain container with `docker
+  stop`; saved to the `idle_job` list first) and started again once the
+  tenant is gone and its 5-minute settle is over. Ported from the fleet's
+  W-459 STOP_OURS (owner ruling).
+  - Never under a Vast renter; nothing but the idle job is touched.
 - **A Paralon tenant unlists Vast.** In dual mode, while a Paralon
   container other than the agent and a rental (an inference worker, model
   download or benchmark) runs on the machine and Paralon shows no rental,

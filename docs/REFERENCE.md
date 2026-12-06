@@ -519,8 +519,9 @@ read holds on its own.
    is **unlisted** (whatever `on_paralon_rental` says: such a container
    cannot be reclaimed with notice; never under a running or stored Vast
    renter, never on an unreadable machine; flag and listing terms saved
-   first, as for any unlist), Vast is not relisted and your idle job is
-   not started (`hold: not relisting Vast yet -- a Paralon container runs
+   first, as for any unlist), your idle job is stopped if it runs (see
+   Your idle job), Vast is not relisted and your idle job is not started
+   (`hold: not relisting Vast yet -- a Paralon container runs
    on the machine (<name>): a tenant whatever Paralon's API says`), nor for
    5 minutes after the last
    one is gone (`settling until <time>`; Paralon's download and its next
@@ -550,7 +551,12 @@ rental** (since v0.5.0). While a Paralon rental runs (the API, or a rental
 container on the machine) and no Vast renter does, the tool stops it, and
 starts it again once the rental is over -- only what it stopped itself (the
 `idle_job` list in the state file, saved before the stop and cleared only
-when a later read shows the job back).
+when a later read shows the job back). Since Unreleased it also **never runs
+beside a Paralon tenant** (rule 3: a Paralon container other than the agent
+and a rental): one running beside it is stopped the same way (`<container>
+running (a tenant whatever the API says): stop the host's idle job ...`),
+and started again once the tenant is gone and its 5-minute settle is over.
+Not under a Vast renter.
 
 - **A Vast default job** (a running `C.<id>` container whose image matches):
   stopped and started through Vast, because Vast's daemon restarts a default
