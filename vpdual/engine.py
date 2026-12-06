@@ -16,7 +16,9 @@ Rules (all modes):
      renter's GPU. While a Paralon rental is being reclaimed the agent stays
      up (it runs the reclaim). When no Vast renter is left, the agent is
      started again -- only if this tool stopped it, and only once the
-     machine shows the GPU free (no compute process, memory near 0).
+     machine shows the GPU free (no compute process, memory near 0) and no
+     Vast renter on consecutive passes for AGENT_START_SETTLE_S; a failed
+     start backs off (AGENT_START_RETRY_S, doubling), notifying once.
      "A Vast renter is running" = Vast's running count OR a running Vast
      container (C.<id>) on the machine itself: the count is a hint, the
      machine decides. Paralon is made available again only when the machine
@@ -136,6 +138,26 @@ RELIST_BACKOFF_S = 600
 # gone -- Paralon's download and its next inference worker follow each other,
 # and a relist in the gap would only put Vast back under the next one.
 TENANT_SETTLE_S = 300
+# THE AGENT'S START (the fleet's W-460). The agent mounts docker.sock and asks
+# for every GPU, so a start beside a renter reaches the renter. It is started
+# only once the machine has read free (no Vast renter, the GPU free) on
+# consecutive passes for AGENT_START_SETTLE_S, each pass with its own fresh
+# Vast read: a renter hand-over (one contract ends, the next lands) is then
+# not a start-then-stop. A gap over AGENT_PASS_GAP_S (or 3 x fast_poll_s)
+# between free passes starts the count again.
+AGENT_START_SETTLE_S = 120
+AGENT_PASS_GAP_S = 30
+# A FAILED start -- `docker start` failing, or the agent read down again
+# within AGENT_START_HOLD_S of a start that returned -- is retried after
+# AGENT_START_RETRY_S, doubling to AGENT_START_BACKOFF_MAX_S, with ONE
+# notification a spell; the spell ends when the agent reads running.
+AGENT_START_RETRY_S = 600
+AGENT_START_BACKOFF_MAX_S = 6 * 3600
+AGENT_START_HOLD_S = 600
+
+
+def _hms(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%H:%M:%SZ")
 
 
 def describe_listing(listing):
@@ -183,6 +205,11 @@ class Controller:
         self.burst_until = 0.0
         self._jupyter_refresh = {}    # machine id -> (last start, running thread)
         self._idle_stop_sent = {}     # machine id -> when `stop instance` was sent
+        # The agent's start (in memory: a restart starts the settle again):
+        # machine id -> (free since, last free pass); machine id -> the start
+        # spell {"at": last start that returned, "fails", "next", "told"}.
+        self._agent_free = {}
+        self._agent_start = {}
 
     # -- bookkeeping ---------------------------------------------------
     @property
@@ -213,12 +240,12 @@ class Controller:
                 + ")")
         return [m]
 
-    def _decide(self, machine, msg, level=logging.INFO):
+    def _decide(self, machine, msg, level=logging.INFO, notify=True):
         would = level == logging.INFO and not msg.startswith(("hold", "ok"))
         prefix = ("DRY-RUN would: " if self.dry_run else
                   "NOT ARMED: would " if not self.armed else "") if would else ""
         log.log(level, "[%s] %s%s", machine.vast_machine_id, prefix, msg)
-        if level >= logging.WARNING and self._notifying:
+        if level >= logging.WARNING and notify and self._notifying:
             self.notifier.warning(machine.vast_machine_id, msg)
         self.pass_decisions.append((machine.vast_machine_id, msg))
         now = datetime.fromtimestamp(self.clock(), timezone.utc).strftime(
@@ -554,6 +581,8 @@ class Controller:
         the machine comes back within seconds, not a minute."""
         flags = self.mstate(m)["took_off"]
         owed = flags["agent"] or (flags["paralon"] and not node.available)
+        if self._agent_backing_off(m):
+            owed = False              # a failed start waits minutes: no 5 s passes
         if m.paralon_agent and (vast_held or (not vast_renter and owed)):
             self.recovering.add(m.vast_machine_id)
         else:
@@ -707,6 +736,12 @@ class Controller:
 
     def _agent(self, m, vast_renter, node, machine=None):
         """Rule 1, agent half: the Paralon agent is off while Vast rents."""
+        # The start's settle runs only over consecutive free passes: any pass
+        # that is not one (a renter, an unread machine, a busy GPU) ends it.
+        prev_free = self._agent_free.pop(m.vast_machine_id, None)
+        spell = self._agent_start.get(m.vast_machine_id)
+        if vast_renter and spell:
+            spell["at"] = None        # down from here on is our stop, not a failed start
         st = self.mstate(m)
         flags = st["took_off"]
         control = self._control(m)
@@ -764,12 +799,20 @@ class Controller:
             return all(self._docker_write(m, verb, arg, control=control
                                           if verb != "kill" else None)
                        for verb, arg in steps)
+        mid = m.vast_machine_id
         if not flags["agent"]:
             return True               # someone else stopped it: leave it
         if agent.running:
             flags["agent"] = False    # confirmed back
+            self._agent_start.pop(mid, None)      # a failed-start spell is over
             self._decide(m, "Paralon agent is running again; flag cleared")
             return True
+        now = self.clock()
+        spell = self._agent_start.setdefault(mid, {"at": None, "fails": 0,
+                                                   "next": None, "told": False})
+        if spell["at"] is not None and now - spell["at"] <= AGENT_START_HOLD_S:
+            self._agent_start_failed(m, spell, now, "it is down again "
+                                     f"{int(now - spell['at'])} s after its start")
         free = machine.gpu_free(self.cfg.gpu_free_mib, self.cfg.idle_job_images) \
             if machine is not None else None
         if free is not True:
@@ -777,8 +820,49 @@ class Controller:
                          "before starting the Paralon agent "
                          f"({machine.gpu_text() if machine else 'machine unread'})")
             return True
-        self._decide(m, "no Vast renter and the GPU is free: start the Paralon agent")
-        return self._docker_write(m, "start", agent, control=control)
+        if spell["next"] is not None and now < spell["next"]:
+            self._decide(m, f"hold: the Paralon agent's start failed {spell['fails']} "
+                         f"time(s); next try at {_hms(spell['next'])}")
+            return True               # the settle runs afresh after the back-off
+        since, last = prev_free or (None, None)
+        gap = max(AGENT_PASS_GAP_S, 3 * self.cfg.fast_poll_s)
+        if since is None or not 0 <= now - last <= gap:
+            since = now               # the first free pass, or after a gap
+        self._agent_free[mid] = (since, now)
+        if now - since < AGENT_START_SETTLE_S:
+            self._decide(m, "hold: no Vast renter and the GPU is free; starting the "
+                         "Paralon agent once both stay so on every pass until "
+                         + _hms(since + AGENT_START_SETTLE_S))
+            return True
+        self._decide(m, "no Vast renter and the GPU free for "
+                     f"{AGENT_START_SETTLE_S} s: start the Paralon agent")
+        if self.writes_off:
+            return True
+        try:
+            control.start(agent)
+        except AgentError as exc:
+            self._agent_start_failed(m, spell, now, str(exc))
+            return False
+        spell["at"] = now
+        return True
+
+    def _agent_start_failed(self, m, spell, now, why):
+        """A failed start: back off (doubling), notify once a spell."""
+        spell["at"] = None
+        spell["fails"] += 1
+        wait = min(AGENT_START_RETRY_S * 2 ** (spell["fails"] - 1),
+                   AGENT_START_BACKOFF_MAX_S)
+        spell["next"] = now + wait
+        self._decide(m, f"Paralon agent start failed ({why}); failure "
+                     f"{spell['fails']}, next try at {_hms(spell['next'])} -- "
+                     "the node stays offline on Paralon until it starts",
+                     logging.WARNING, notify=not spell["told"])
+        spell["told"] = True
+
+    def _agent_backing_off(self, m):
+        spell = self._agent_start.get(m.vast_machine_id)
+        return bool(spell and spell["next"] is not None
+                    and self.clock() < spell["next"])
 
     def _control(self, m):
         """v0.8.0: the machine's AgentControl (docker | systemd | none)."""

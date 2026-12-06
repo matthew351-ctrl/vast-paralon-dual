@@ -451,9 +451,18 @@ read holds on its own.
 3. **Rental ended**: the tool relists only what it took off itself, and
    starts the Paralon agent only if it stopped it. After a Vast rental the
    machine is **recovering**: passes run every `fast_poll_s` (5 s) until the
-   GPU is actually free (no compute process, at most `gpu_free_mib` in use),
-   then the agent is started, then it waits until the node shows online on
-   Paralon (a fresh `GET /nodes` once a minute, as Paralon's docs advise),
+   GPU is actually free (no compute process, at most `gpu_free_mib` in use)
+   and has stayed free, with no Vast renter, on every pass for 2 minutes
+   (each pass reads Vast afresh; a renter, a busy GPU, an unreadable machine
+   or a gap of over 30 s between passes starts the 2 minutes again, and so
+   does a restart): a hand-over from one Vast renter to the next is then not
+   a start-then-stop of an agent that can reach the renter's GPU and
+   containers. Then the agent is started. A start that fails (`docker start`
+   errors, or the agent is down again within 10 minutes) is retried after 10
+   minutes, doubling to 6 hours, with one warning notification until the
+   agent runs again; no `fast_poll_s` passes meanwhile. Then it waits
+   until the node shows online on Paralon (a fresh `GET /nodes` once a
+   minute, as Paralon's docs advise),
    and only then sets it available. These flags live in the
    state file, saved before each unlist/pause/stop and cleared only when a
    later read shows the side back, so a restart never loses one. A side you

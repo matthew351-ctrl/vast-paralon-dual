@@ -9,7 +9,7 @@ from vpdual.config import ConfigError, parse_config
 from vpdual.engine import Controller
 
 from helpers import (FakeDocker, FakeParalon, FakeVast, TempDirMixin,
-                     make_config)
+                     make_config, settle_agent_start)
 
 INFER = ("inf1", "ghcr.io/paraloncloud/diffusion-server:latest",
          "paralon-inference-z-image-turbo")
@@ -20,8 +20,9 @@ BENCH = ("bench1", "ghcr.io/paraloncloud/gpu-init:latest", "paralon-gpu-benchmar
 class Base(TempDirMixin, unittest.TestCase):
     def ctl(self, vast, paralon, docker, agent="user@gpu1", dry_run=False):
         cfg = make_config(self.state_path, agent=agent)
+        self.now = [1000.0]
         c = Controller(cfg, vast, paralon, self.store, dry_run=dry_run,
-                       clock=lambda: 1000.0, docker=docker)
+                       clock=lambda: self.now[0], docker=docker)
         if not dry_run:
             c.set_mode("dual")
         else:
@@ -95,7 +96,7 @@ class RenterGoneStartsTheAgent(Base):
         c = self.ctl(v, FakeParalon(available=False), d)
         c.poll()
         v.running = 0
-        c.poll()
+        settle_agent_start(c, self.now)
         self.assertEqual(d.writes[-1], ("start", "agent1"))
         self.assertTrue(self.mstate()["took_off"]["agent"])   # until confirmed
         c.poll()
@@ -113,9 +114,10 @@ class RenterGoneStartsTheAgent(Base):
         v.running = 0
         d.fail_write = True
         with self.assertLogs("vpdual", "WARNING"):
-            c.poll()
+            settle_agent_start(c, self.now)
         d.fail_write = False
-        c.poll()
+        self.now[0] += 600                    # the failed start's back-off,
+        settle_agent_start(c, self.now)       # then a fresh settle (passes were 60 s)
         self.assertEqual(d.writes.count(("start", "agent1")), 2)
         self.assertTrue(d.get("agent1").running)
 

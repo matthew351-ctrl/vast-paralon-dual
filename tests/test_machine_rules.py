@@ -13,7 +13,8 @@ import unittest
 from vpdual.docker_events import events_cmd, start_watcher
 from vpdual.engine import Controller
 
-from helpers import FakeDocker, FakeParalon, FakeVast, TempDirMixin, make_config
+from helpers import (FakeDocker, FakeParalon, FakeVast, TempDirMixin, make_config,
+                     settle_agent_start)
 
 OFF = ("available", "node-1", False)
 ON = ("available", "node-1", True)
@@ -24,7 +25,8 @@ class Base(TempDirMixin, unittest.TestCase):
     def ctl(self, vast, paralon, docker, agent="user@gpu1", idle=None):
         cfg = make_config(self.state_path, agent=agent)
         cfg.idle_job_images = list(idle or [])
-        c = Controller(cfg, vast, paralon, self.store, clock=lambda: 1000.0,
+        self.now = [1000.0]
+        c = Controller(cfg, vast, paralon, self.store, clock=lambda: self.now[0],
                        docker=docker)
         c.set_mode("dual")
         return c
@@ -78,11 +80,13 @@ class Rule3RecoveryAfterTheVastRenter(Base):
         self.assertIn(111, c.recovering)                    # fast passes meanwhile
         d.gpu_procs, d.gpu_mem_mib = 0, 3
         c.poll()
+        self.assertEqual(d.writes, [])                      # the start's settle
+        settle_agent_start(c, self.now)
         self.assertEqual(d.writes, [("start", "agent1")])
 
     def test_paralon_waits_for_the_agent_then_the_node(self):
         c, d, p = self._after_rental()
-        c.poll()                                            # starts the agent
+        settle_agent_start(c, self.now)                     # starts the agent
         self.assertNotIn(ON, p.writes)                      # agent was not running
         p.nodes["node-1"]["online"] = False
         c.poll()                                            # agent up, node offline
@@ -107,6 +111,7 @@ class Rule3RecoveryAfterTheVastRenter(Base):
 
     def test_recovery_ends_when_nothing_is_owed(self):
         c, d, p = self._after_rental()
+        settle_agent_start(c, self.now)
         for _ in range(3):
             p.nodes["node-1"]["online"] = True
             c.poll()

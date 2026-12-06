@@ -3,7 +3,8 @@
 import subprocess
 import unittest
 
-from helpers import FakeDocker, FakeParalon, FakeVast, TempDirMixin, make_config
+from helpers import (FakeDocker, FakeParalon, FakeVast, TempDirMixin, make_config,
+                     settle_agent_start)
 
 from vpdual.agent import DockerHost, SystemdControl
 from vpdual.config import ConfigError, parse_config
@@ -52,7 +53,8 @@ class EngineControl(TempDirMixin, unittest.TestCase):
         cfg = make_config(self.state_path, agent="me@gpu1")
         cfg.machines[0].agent_control = control
         cfg.machines[0].paralon_agent_unit = UNIT if control == "systemd" else ""
-        c = Controller(cfg, vast, paralon, self.store, clock=lambda: 1000.0,
+        self.now = [1000.0]
+        c = Controller(cfg, vast, paralon, self.store, clock=lambda: self.now[0],
                        docker=docker)
         c.set_mode("dual")
         return c
@@ -67,7 +69,7 @@ class EngineControl(TempDirMixin, unittest.TestCase):
         self.assertEqual(d.writes, [("systemctl stop", UNIT), ("kill", ["w1"])])
         self.assertTrue(self.mstate()["took_off"]["agent"])
         v.running = 0
-        c.poll()
+        settle_agent_start(c, self.now)
         self.assertEqual(d.writes[-1], ("systemctl start", UNIT))
 
     def test_none_touches_nothing_and_waits_for_nothing(self):

@@ -273,3 +273,13 @@ class TempDirMixin:
 
     def mstate(self, mid=111):
         return StateStore(self.state_path).load([mid])["machines"][str(mid)]
+
+
+def settle_agent_start(ctl, now, step=20):
+    """Pass every `step` s (one-item list clock `now`) through the agent's
+    start settle (engine.AGENT_START_SETTLE_S): the last pass starts it."""
+    from vpdual.engine import AGENT_START_SETTLE_S
+    ctl.poll()
+    for _ in range(AGENT_START_SETTLE_S // step):
+        now[0] += step
+        ctl.poll()

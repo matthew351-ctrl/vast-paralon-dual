@@ -8,6 +8,25 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
 
 ## Unreleased
 
+- **The Paralon agent starts after a Vast rental only once the machine
+  has stayed free for 2 minutes, and a failed start backs off.** The agent
+  can reach a renter's GPU and containers, so a hand-over from one Vast
+  renter to the next must not start it in the gap.
+  - The start waits until the machine reads no Vast renter and the GPU free
+    on consecutive passes for 120 s, each pass with its own Vast read. A
+    renter, a busy GPU, an unreadable machine, a gap of over 30 s between
+    passes (3 x `fast_poll_s` if that is more) or a restart starts the
+    count again. The log names when the wait ends: `hold: ... starting the
+    Paralon agent once both stay so on every pass until <time>`.
+  - A failed start -- `docker start` / `systemctl --user start` erroring,
+    or the agent read down again within 10 minutes of a start -- is retried
+    after 10 minutes, doubling to 6 hours, with ONE warning notification
+    until the agent reads running again (it was one a pass, rate-limited to
+    one per 10 minutes). No `fast_poll_s` passes while it backs off.
+  - An unreadable machine under a Vast renter already notified (`cannot
+    read the machine`, at once, then at most every 10 minutes); now tested.
+  - Ported from the fleet's W-460 start rules (120 s settle, 600 s
+    doubling back-off, one notice a spell).
 - **A Paralon container on the machine holds Vast's relist, whatever
   Paralon's API says.** This reverses v0.5.0's choice to ignore Paralon's
   leftovers (the agent's inference workers, model downloads and benchmarks)
