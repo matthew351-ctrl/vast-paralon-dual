@@ -18,10 +18,12 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
   the machine, or Vast's running count when Vast was readable) still gets
   the agent stopped and its containers killed -- no API needed. The
   Paralon pause and the reclaim still wait for the API.
-  - A Paralon rental container alone (no rental on the API) keeps the agent
-    up beside a running Vast renter for 3 minutes at most: then it is
-    taken as an orphan, the agent is stopped and one warning is sent. The
-    container itself is never touched.
+  - A Paralon rental container alone (the API read and showing no rental)
+    keeps the agent up beside a running Vast renter for 3 minutes at most,
+    counted only over passes that read the API: then it is taken as an
+    orphan, the agent is stopped and one warning is sent. While Paralon's
+    API cannot be read, a rental container counts as rented and the 3
+    minutes do not run. The container itself is never touched.
 - **The Paralon agent starts after a Vast rental only once the machine
   has stayed free for 2 minutes, and a failed start backs off.** The agent
   can reach a renter's GPU and containers, so a hand-over from one Vast

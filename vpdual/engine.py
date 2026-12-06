@@ -405,7 +405,7 @@ class Controller:
                 self._decide(m, f"hold: {side} unreadable ({exc})",
                              logging.WARNING)
                 self._rule1_on_the_machine(m, (vms or {}).get(m.vast_machine_id),
-                                           f"{side} unreadable")
+                                           f"{side} unreadable", api_rented=None)
             self._save()
             return False
         return self.apply(data, active)
@@ -432,12 +432,15 @@ class Controller:
             why = vm or "not found in your Vast account"
             self._decide(m, f"hold: Vast machine unreadable ({why})",
                          logging.WARNING)
-            self._rule1_on_the_machine(m, None, "the Vast machine unreadable")
+            self._rule1_on_the_machine(m, None, "the Vast machine unreadable",
+                                       api_rented=None)
             return False
         if node is None:
             machine = self._read_machine(m) if m.paralon_agent else None
+            # the API was read and has no such node: no rental on it
             self._rule1_on_the_machine(m, vm, "the Paralon node not in GET /nodes",
-                                       machine=machine)
+                                       api_rented=False, machine=machine,
+                                       read_tried=bool(m.paralon_agent))
             if st["took_off"]["vast"] and not vm.listed:
                 # The node is gone (deleted, or re-created with a new id): give
                 # Vast back rather than leaving the machine unlisted with nobody
@@ -568,15 +571,19 @@ class Controller:
                              vast_held and vast_block != tenant_block)
         return ok
 
-    def _rule1_on_the_machine(self, m, vm, why, machine=None):
+    def _rule1_on_the_machine(self, m, vm, why, *, api_rented, machine=None,
+                              read_tried=False):
         """Rule 1's machine half on a pass that cannot run the full rules (Vast
         or Paralon unreadable, the node not in GET /nodes): a running Vast
         renter -- a C.<id> container on the machine, or Vast's running count
         when Vast was read -- still gets the agent stopped and its containers
-        killed. No API call: the pause and the reclaim wait for the API."""
+        killed. No API call: the pause and the reclaim wait for the API.
+        `api_rented`: None when Paralon's API was not read (an outage), False
+        when it was read and shows no rental. `read_tried`: the caller already
+        tried the machine read (`machine` None = it failed): not read again."""
         if not m.paralon_agent or self.mstate(m)["mode"] not in MODES:
             return
-        if machine is None:
+        if machine is None and not read_tried:
             machine = self._read_machine(m)
         if machine is None:
             return
@@ -586,27 +593,40 @@ class Controller:
         rentals = machine.paralon_rentals()
         self._agent_under_renter(
             m, f"Vast renter running ({why}: rule 1 on the machine alone)",
-            self._agent_rented(m, rentals, False, True), machine.containers,
+            self._agent_rented(m, rentals, api_rented, True), machine.containers,
             self._control(m))
 
     def _agent_rented(self, m, rentals, api_rented, running_renter):
         """Is Paralon rented, for the agent's stop? The API, or a rental
         container on the machine -- but a container alone keeps the agent up
-        beside a RUNNING Vast renter for RENTAL_ONLY_HOLD_S at most: then it
-        is an orphan (one warning) and the agent is stopped."""
+        beside a RUNNING Vast renter for RENTAL_ONLY_HOLD_S at most, counted
+        only over consecutive passes whose API read shows no rental: then it
+        is an orphan (one warning) and the agent is stopped. `api_rented`
+        None (Paralon's API unread): the container counts as rented and the
+        count neither starts nor advances."""
         mid = m.vast_machine_id
         if api_rented or not rentals or not running_renter:
             self._rental_only_since.pop(mid, None)
             return bool(api_rented or rentals)
-        hold = self._rental_only_since.setdefault(mid, [self.clock(), False])
-        if self.clock() - hold[0] < RENTAL_ONLY_HOLD_S:
+        now = self.clock()
+        # {"counted": s, "last": the last counted pass or None, "warned"}
+        hold = self._rental_only_since.setdefault(
+            mid, {"counted": 0.0, "last": None, "warned": False})
+        if api_rented is None:
+            hold["last"] = None       # an outage pass: not counted, and a gap
+            return hold["counted"] < RENTAL_ONLY_HOLD_S
+        if hold["last"] is not None and now >= hold["last"]:
+            hold["counted"] += now - hold["last"]
+        hold["last"] = now
+        if hold["counted"] < RENTAL_ONLY_HOLD_S:
             return True
-        if not hold[1]:
-            hold[1] = True
+        if not hold["warned"]:
+            hold["warned"] = True
             self._decide(m, f"Paralon rental container(s) {', '.join(rentals)} kept the "
                          f"Paralon agent up beside a Vast renter for "
-                         f"{RENTAL_ONLY_HOLD_S // 60} min+ with no rental on Paralon's "
-                         "API (an orphaned rental container?): the agent is stopped",
+                         f"{RENTAL_ONLY_HOLD_S // 60} min+ with Paralon's API read and "
+                         "showing no rental (an orphaned rental container?): the "
+                         "agent is stopped",
                          logging.WARNING)
         return False
 

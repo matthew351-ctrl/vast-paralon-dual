@@ -540,5 +540,63 @@ class RentalContainerAloneIsCapped(Base):
         self.assertEqual(self.sent("orphaned"), [])
 
 
+class RentalCapIgnoresAnOutage(Base):
+    """probe6: a Paralon outage is not "no rental on the API" -- it never
+    stops the agent of a live rental mid-reclaim."""
+
+    def live_rental_with_a_renter(self):
+        v, p, d = FakeVast(), FakeParalon(available=False, rented=True), FakeDocker()
+        d.add(*RENTAL)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        c.poll()
+        d.add(*VAST_C)
+        v.running = 1
+        self.now[0] += 5
+        c.poll()
+        self.assertIn(("reclaim", "node-1"), p.writes)
+        return c, v, p, d
+
+    def test_paralon_outage_keeps_the_agent_up(self):
+        c, v, p, d = self.live_rental_with_a_renter()
+        p.fail_read = True
+        with self.assertLogs("vpdual", "WARNING"):
+            self.passes(c, 240, step=30)
+        p.fail_read = False
+        self.passes(c, 300, step=30)
+        self.assertEqual(d.writes, [])
+        self.assertTrue(d.get("agent1").running)
+        self.assertEqual(self.sent("orphaned"), [])
+
+    def test_only_api_read_passes_count_toward_the_cap(self):
+        v, p, d = FakeVast(running=1), FakeParalon(available=False), FakeDocker()
+        d.add(*RENTAL).add(*VAST_C)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        c.poll()
+        self.passes(c, 120)                          # 120 s counted (API: no rental)
+        p.fail_read = True
+        with self.assertLogs("vpdual", "WARNING"):
+            self.passes(c, 300, step=30)             # the outage: not counted
+        p.fail_read = False
+        self.passes(c, 40)                           # a gap, then 20 s counted
+        self.assertEqual(d.writes, [])
+        self.passes(c, 40)                           # 140 + 40 = 180 s
+        self.assertEqual(d.writes, [("stop", ["agent1"])])
+
+
+class NodeMissingReadsTheMachineOnce(Base):
+    def test_unreadable_machine_is_not_read_twice(self):
+        v, p, d = FakeVast(), FakeParalon(available=True, rented=True), FakeDocker()
+        d.add(*RENTAL)
+        c = self.ctl(v, p, d)
+        c.poll()
+        p.nodes.clear()
+        d.fail_read = True
+        before = d.machine_reads
+        with self.assertLogs("vpdual", "WARNING"):
+            c.poll()
+        self.assertEqual(d.machine_reads - before, 1)
+        self.assertEqual(lists(v), [])
+
+
 if __name__ == "__main__":
     unittest.main()

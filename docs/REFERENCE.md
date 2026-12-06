@@ -418,9 +418,10 @@ read holds on its own.
    see rule 3.) While a Paralon rental is being reclaimed the agent stays
    up, because it runs the reclaim (a rental counts from its container on
    the machine, before the API shows it -- for 3 minutes at most beside a
-   running Vast renter: a rental container the API never shows is taken as
-   an orphan, the agent is stopped and one warning is sent); it is stopped
-   once the rental has ended. Its other containers are killed even then, whatever the API says
+   running Vast renter, counted only while the API is read and showing no
+   rental: such a container is then taken as an orphan, the agent is
+   stopped and one warning is sent; while the API cannot be read, a rental
+   container counts as rented); it is stopped once the rental has ended. Its other containers are killed even then, whatever the API says
    of the node, and with `agent_control: none` too (the agent itself is
    left alone there).
    **This machine half needs no API**: on a pass that cannot read Vast or
