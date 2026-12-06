@@ -12,6 +12,7 @@ not unlist), and a relist restores the machine's own prices.
                           "saved_listing": null,
                           "idle_job": [],
                           "reclaim_sent_at": null,
+                          "tenant_seen_at": null,
                           "decisions": [...]}}}
 """
 
@@ -43,6 +44,11 @@ def default_machine_state():
         # once they are throttled. Cleared when the side is confirmed back.
         "relist_attempts": 0,
         "relist_next_at": None,
+        # When a Paralon container other than the agent and a rental (an
+        # inference worker, a model download, a benchmark) last ran on the
+        # machine: Vast is not relisted while one runs, nor for
+        # TENANT_SETTLE_S after (engine._tenant_block).
+        "tenant_seen_at": None,
         "decisions": [],
     }
 
@@ -69,6 +75,9 @@ def _clean(saved):
     if isinstance(saved.get("relist_next_at"), (int, float)) and \
             not isinstance(saved.get("relist_next_at"), bool):
         st["relist_next_at"] = saved["relist_next_at"]
+    if isinstance(saved.get("tenant_seen_at"), (int, float)) and \
+            not isinstance(saved.get("tenant_seen_at"), bool):
+        st["tenant_seen_at"] = saved["tenant_seen_at"]
     if isinstance(saved.get("decisions"), list):
         st["decisions"] = saved["decisions"][-MAX_DECISIONS:]
     return st

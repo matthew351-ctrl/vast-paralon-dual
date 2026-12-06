@@ -34,8 +34,10 @@ needs, first:
    switches listings, but only from Vast's running count and Paralon's API
    on a 60 s pass: no renter seen from the machine's containers, no
    `docker events`, the Paralon agent and its leftovers keep running beside
-   Vast renters, your idle job keeps running beside Paralon renters, and
-   nothing waits for the GPU to be free before the other side is listed.
+   Vast renters, your idle job keeps running beside Paralon renters, a
+   Paralon inference worker the API does not report does not hold Vast's
+   relist, and nothing waits for the GPU to be free before the other side
+   is listed.
 4. **Docker 29.2 or newer** on the machine. On a Vast host the NVIDIA runtime is
    in CDI mode, and older Docker cannot give the Paralon agent the GPU. Upgrade
    Docker following Vast's own host instructions.
@@ -410,7 +412,9 @@ read holds on its own.
    benchmark) is killed. The agent goes first (2 s grace), so it is gone
    before the containers it watches die; the leftovers are killed outright
    because Paralon's inference worker ignores a polite stop and would hold
-   the renter's GPU memory for Docker's whole stop timeout. While a Paralon rental is being reclaimed the agent stays
+   the renter's GPU memory for Docker's whole stop timeout. (Without a Vast
+   renter those containers are left running, but they hold Vast's relist:
+   see rule 3.) While a Paralon rental is being reclaimed the agent stays
    up, because it runs the reclaim; it is stopped once the rental has ended.
    A Paralon rental's container and Vast's containers are never touched. If
    Docker restarts and brings the agent back during the rental, the next pass
@@ -460,11 +464,23 @@ read holds on its own.
    relisted only once no Paralon rental container runs on the machine and
    the GPU is free (no compute process, at most `gpu_free_mib` in use); until
    then the pass logs `hold: not relisting Vast yet -- ...` and passes run
-   every `fast_poll_s`. An unreadable machine holds too. The agent's own
-   benchmark or inference worker does not hold it (it may run as long as the
-   agent does, and rule 1 kills it the moment a Vast renter arrives). A
-   machine without `paralon_agent` is relisted as soon as the API shows the
-   rental ended.
+   every `fast_poll_s`. An unreadable machine holds too.
+   **Any other Paralon container is a tenant too**, whatever Paralon's API
+   says (since Unreleased; v0.5.0 let Vast relist beside them): while one of
+   the agent's inference workers, model downloads or benchmarks runs on the
+   machine, Vast is not relisted and your idle job is not started (`hold: not
+   relisting Vast yet -- a Paralon container runs on the machine (<name>): a
+   tenant whatever Paralon's API says`), nor for 5 minutes after the last
+   one is gone (`settling until <time>`; Paralon's download and its next
+   inference worker follow each other). The time it was last seen is kept in
+   the state file, so a restart does not cut the wait short. This hold can
+   last as long as the agent keeps such a container running; it uses the
+   normal pass interval, not `fast_poll_s`. A Vast renter arriving still
+   kills those containers at once (rule 1). Why: on a fleet machine Vast was
+   relisted under a running `paralon-inference-*` container that Paralon's
+   API did not report, and Vast's own bandwidth test then ran out of GPU
+   memory and Vast hid the machine. A machine without `paralon_agent` is
+   relisted as soon as the API shows the rental ended.
 
 ### Your idle job
 

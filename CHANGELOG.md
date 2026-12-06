@@ -8,6 +8,25 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
 
 ## Unreleased
 
+- **A Paralon container on the machine holds Vast's relist, whatever
+  Paralon's API says.** This reverses v0.5.0's choice to ignore Paralon's
+  leftovers (the agent's inference workers, model downloads and benchmarks)
+  in the hand-back after a Paralon rental. Why: on a fleet machine Vast was
+  relisted under a running `paralon-inference-*` container (22.8 GB of GPU
+  memory) while Paralon's API read the node available; Vast's bandwidth test
+  then ran out of GPU memory and Vast hid the machine.
+  - While one runs, a Vast relist this tool owes and the host's idle job
+    start both hold: `hold: not relisting Vast yet -- a Paralon container
+    runs on the machine (<name>): a tenant whatever Paralon's API says`.
+  - And for 5 minutes after the last one is gone (`settling until <time>`):
+    Paralon's download and its next inference worker follow each other.
+    The time one was last seen is kept in the state file
+    (`tenant_seen_at`), so a restart does not cut the settle short; a clock
+    stepped back settles from now.
+  - An unreadable machine holds as before. The hold runs at the normal pass
+    interval, not `fast_poll_s` (it can last hours).
+  - Unchanged: a Vast renter arriving still kills those containers at once
+    (rule 1), and they never unlist a listed Vast machine by themselves.
 - **Web UI: the Paralon state says only what is true now.**
   - "This tool paused it and owes the un-pause" (and "Owes: Paralon
     un-pause") shows only while the node reads paused: online, closed to

@@ -47,7 +47,10 @@ Mode rules:
            3. When the reason ends, relist ONLY what this tool took off. After
               a Paralon rental, for a machine with `paralon_agent`, Vast is
               relisted only once no Paralon rental container runs and the GPU
-              is free (v0.5.0).
+              is free (v0.5.0), and no other Paralon container (inference
+              worker, download, benchmark) runs nor ran in the last
+              TENANT_SETTLE_S: a tenant whatever the API says (Unreleased;
+              v0.5.0 let those run beside the relist).
 
 The host's idle job (`idle_job_images`, machines with `paralon_agent`): it
 never runs under a Paralon rental (v0.5.0). While one runs (and no Vast
@@ -127,6 +130,12 @@ IDLE_STOP_WAIT_S = 60
 # only every RELIST_BACKOFF_S (Vast refuses some listings with exit 0).
 RELIST_FAST_TRIES = 5
 RELIST_BACKOFF_S = 600
+# A PARALON CONTAINER IS A TENANT WHATEVER THE API SAYS: a running inference
+# worker, model download or benchmark (`leftovers()`) holds Vast's relist and
+# the idle job's start, and so does the last one for this long after it is
+# gone -- Paralon's download and its next inference worker follow each other,
+# and a relist in the gap would only put Vast back under the next one.
+TENANT_SETTLE_S = 300
 
 
 def describe_listing(listing):
@@ -417,7 +426,8 @@ class Controller:
         # After a Paralon rental, Vast is relisted only once its container is
         # gone and the GPU is free (v0.5.0); the host's idle job restarts on
         # the same condition, after the relist.
-        handback_block = self._handback_block(m, machine, rentals)
+        tenant_block = self._tenant_block(m, machine)
+        handback_block = self._handback_block(m, machine, rentals, tenant_block)
         vast_block = (handback_block if self.mstate(m)["took_off"]["vast"]
                       and not node.rented else None)
 
@@ -442,7 +452,10 @@ class Controller:
                                 handback_block) and ok
             self._pin_jupyter(m)
             self._refresh_jupyter(m, machine)
-        vast_held = bool(vast_block) and not vast_off and not vm.listed
+        # A tenant hold can last hours (an inference worker) and its settle
+        # names its end: no fast passes for it, only for the GPU-free wait.
+        vast_held = (bool(vast_block) and not vast_off and not vm.listed
+                     and vast_block != tenant_block)
         self._track_recovery(m, vast_renter, node, vast_held)
         return ok
 
@@ -479,10 +492,44 @@ class Controller:
             return "the Paralon agent is not running yet"
         return None
 
-    def _handback_block(self, m, machine, rentals):
+    def _tenant_block(self, m, machine):
+        """Why a Paralon container other than the agent and a rental holds
+        the hand-back (Vast's relist, the host's idle job), or None: one runs
+        on the machine now, or the last one left under TENANT_SETTLE_S ago.
+        Whatever Paralon's API says: an inference worker can run on a node
+        the API reads available. The time it was last seen is kept in the
+        state file, so a restart does not cut the settle short."""
+        if not m.paralon_agent or machine is None:
+            return None
+        st, now = self.mstate(m), self.clock()
+        extra = leftovers(machine.containers)
+        if extra:
+            if st["tenant_seen_at"] is None:
+                self._dirty = True
+            st["tenant_seen_at"] = now
+            return ("a Paralon container runs on the machine ("
+                    + ", ".join(c.name for c in extra)
+                    + "): a tenant whatever Paralon's API says")
+        seen = st["tenant_seen_at"]
+        if seen is None:
+            return None
+        if seen > now:                # the clock stepped back: settle from now
+            st["tenant_seen_at"] = seen = now
+            self._dirty = True
+        if now - seen >= TENANT_SETTLE_S:
+            st["tenant_seen_at"] = None
+            self._dirty = True
+            return None
+        until = datetime.fromtimestamp(seen + TENANT_SETTLE_S, timezone.utc)
+        return ("the last Paralon container left the machine under "
+                f"{TENANT_SETTLE_S // 60} min ago; settling until "
+                f"{until.strftime('%H:%M:%SZ')}")
+
+    def _handback_block(self, m, machine, rentals, tenant_block=None):
         """Why the GPU is not yet free to hand back after a Paralon rental (to
         Vast's relist and the host's idle job), or None. Only for a machine
-        this tool can read; others keep the API-only rule."""
+        this tool can read; others keep the API-only rule. `tenant_block`:
+        _tenant_block's answer for the machine this pass."""
         if not m.paralon_agent:
             return None
         if machine is None:
@@ -490,11 +537,11 @@ class Controller:
         if rentals:
             return ("the Paralon rental's container is still running on the "
                     f"machine ({', '.join(rentals)})")
-        if leftovers(machine.containers):
-            # The agent's own benchmark / inference worker: it can hold the GPU
-            # for as long as the agent runs, and rule 1 kills it the moment a
-            # Vast renter arrives -- waiting on it could hold Vast off forever.
-            return None
+        if tenant_block:
+            # Reverses v0.5.0, which let Vast relist beside the agent's own
+            # inference worker / download / benchmark. A Vast renter arriving
+            # still kills them at once (rule 1, _agent).
+            return tenant_block
         if machine.gpu_free(self.cfg.gpu_free_mib, self.cfg.idle_job_images) is not True:
             return ("the Paralon rental has ended but the GPU is not free yet "
                     f"({machine.gpu_text()})")

@@ -377,13 +377,16 @@ class Fix5VastRelistWaitsForTheGpu(Base):
             c.poll()
         self.assertEqual(lists(v), [])
 
-    def test_a_paralon_side_job_does_not_hold_vast_forever(self):
+    def test_a_paralon_side_job_holds_the_relist(self):
+        # Reversed (W-459 port): a Paralon container is a tenant whatever the
+        # API says; tests/test_paralon_tenant_hold.py has the settle.
         c, v, p, d = self._after_rental()
         d.containers_ = [x for x in d.containers_ if x.id != "r1"]
         d.add("b1", "ghcr.io/paraloncloud/benchmark:1", "paralon-bench", True, "benchmark")
         d.gpu_procs, d.gpu_mem_mib = 1, 9000
         c.poll()
-        self.assertEqual(len(lists(v)), 1)          # rule 1 kills it if a renter comes
+        self.assertEqual(lists(v), [])
+        self.assertIn("a Paralon container runs on the machine (paralon-bench)", self.said(c))
 
     def test_api_only_machine_relists_at_once(self):
         v, p = FakeVast(), FakeParalon(available=True, rented=True)
