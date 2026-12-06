@@ -14,6 +14,8 @@ from vpdual.status import pass_snapshot
 from helpers import (FakeDocker, FakeParalon, FakeVast, TempDirMixin, make_config,
                      settle_agent_start)
 
+SIDE = ("s1", "ghcr.io/paraloncloud/sidecar:1", "paralon-sidecar-abc")
+
 TARGET = "user@gpu1"
 INFER = ("inf1", "vllm/vllm-openai:latest", "paralon-inference-qwen3-3b")
 RENTAL = ("r1", "ghcr.io/paraloncloud/jupyter:latest", "jupyter-abc", True, "rental")
@@ -104,9 +106,15 @@ class M1TenantSeenAtIsSaved(Base):
         c.poll()
         d.containers_ = [x for x in d.containers_ if x.id != "r1"]
         d.add(*INFER)
-        self.passes(c, 300, step=30)
-        on_disk = StateStore(self.state_path).load([111])["machines"]["111"]
-        self.assertEqual(on_disk["tenant_seen_at"], self.now[0])
+        seen = []
+        for _ in range(10):
+            self.passes(c, 30, step=30)
+            seen.append(StateStore(self.state_path).load([111])["machines"]["111"]
+                        ["tenant_seen_at"])
+        # follows the worker, written at most once a minute (review L-d)
+        self.assertTrue(all(0 <= t - s < 60 for t, s in
+                            zip(range(1030, 1330, 30), seen)), seen)
+        self.assertEqual(len(set(seen)), 5)
 
 
 class M2SlowPassesDoNotBreakTheSettle(Base):
@@ -326,6 +334,104 @@ class L5AgentControlNoneStillKillsLeftovers(Base):
         c.poll()
         self.assertEqual(d.writes, [("kill", ["inf1"])])
         self.assertFalse(self.mstate()["took_off"]["agent"])
+
+
+# -- re-review (PASS WITH FIXES), probe4 ------------------------------------
+class MAStoredOnlyBesideALiveParalonRental(Base):
+    def test_rental_sidecar_and_agent_left_alone(self):
+        v = FakeVast(running=0, resident=1)
+        p, d = FakeParalon(available=False, rented=True), FakeDocker()
+        d.add(*RENTAL).add(*SIDE)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        with self.assertLogs("vpdual", "WARNING"):          # rented + stored: warns
+            self.passes(c, 180, step=60)
+        self.assertEqual(d.writes, [])
+        self.assertIn("stays up until the Paralon rental ends", self.said(c))
+
+    def test_api_lag_rental_container_keeps_the_agent_up(self):
+        v = FakeVast(running=0, resident=1)
+        p, d = FakeParalon(available=False), FakeDocker()   # API: not rented yet
+        d.add(*RENTAL).add(*SIDE)
+        c = self.ctl(v, p, d, policy="keep_vast_listed")
+        c.poll()
+        self.assertEqual(d.writes, [])
+
+    def test_stored_only_without_a_rental_still_stops_and_kills(self):
+        v = FakeVast(running=0, resident=1)
+        p, d = FakeParalon(available=False), FakeDocker()
+        d.add(*SIDE)
+        self.ctl(v, p, d).poll()
+        self.assertEqual(d.writes, [("stop", ["agent1"]), ("kill", ["s1"])])
+
+    def test_a_running_renter_still_kills_beside_a_rental(self):
+        v = FakeVast(running=1)
+        p, d = FakeParalon(available=False, rented=True), FakeDocker()
+        d.add(*RENTAL).add(*SIDE)
+        self.ctl(v, p, d, policy="keep_vast_listed").poll()
+        self.assertEqual(d.writes, [("kill", ["s1"])])      # the agent stays up
+
+
+class MBNodeMissingUsesTheFullHandBack(Base):
+    def unlisted_then_node_gone(self):
+        v, p, d = FakeVast(), FakeParalon(available=True, rented=True), FakeDocker()
+        d.add(*RENTAL)
+        c = self.ctl(v, p, d)
+        c.poll()
+        self.assertFalse(v.listed)
+        p.nodes.clear()
+        self.now[0] += 60
+        return c, v, p, d
+
+    def test_a_rental_container_holds(self):
+        c, v, p, d = self.unlisted_then_node_gone()
+        with self.assertLogs("vpdual", "WARNING") as logs:
+            c.poll()
+        self.assertEqual(lists(v), [])
+        self.assertIn("rental's container is still running", self.said(c))
+        self.assertNotIn("relisting the Vast machine", "\n".join(logs.output))   # L-c
+
+    def test_a_busy_gpu_holds_then_relists(self):
+        c, v, p, d = self.unlisted_then_node_gone()
+        d.containers_ = [x for x in d.containers_ if x.id != "r1"]
+        d.gpu_procs, d.gpu_mem_mib = 1, 20000
+        with self.assertLogs("vpdual", "WARNING"):
+            c.poll()
+        self.assertEqual(lists(v), [])
+        self.assertIn("GPU is not free", self.said(c))
+        d.gpu_procs, d.gpu_mem_mib = 0, 0
+        self.now[0] += 60
+        with self.assertLogs("vpdual", "WARNING") as logs:
+            c.poll()
+        self.assertEqual(len(lists(v)), 1)
+        self.assertIn("relisting the Vast machine", "\n".join(logs.output))
+
+    def test_tenant_hold_warns_after_10_min_here_too(self):
+        c, v, p, d = self.unlisted_then_node_gone()
+        d.containers_ = [x for x in d.containers_ if x.id != "r1"]
+        d.add(*INFER)
+        with self.assertLogs("vpdual", "WARNING"):
+            self.passes(c, 900, step=60)
+        self.assertEqual(lists(v), [])
+        self.assertEqual(len(self.sent("Vast relist held for 10 min+")), 1)
+
+
+class LaAtLeastThreeFreePasses(Base):
+    def test_two_slow_free_passes_130_s_apart_do_not_start(self):
+        d = SlowDocker()
+        d.now = self.now
+        v, p = FakeVast(running=1), FakeParalon(available=False)
+        c = self.ctl(v, p, d)
+        c.poll()
+        v.running = 0
+        d.slow = 125
+        c.poll()                                     # free pass 1
+        self.now[0] += 5
+        c.poll()                                     # free pass 2, 130 s later
+        self.assertNotIn(START, d.writes)
+        self.assertIn("(at least 3 passes)", self.said(c))
+        self.now[0] += 5
+        c.poll()                                     # the third
+        self.assertEqual(d.writes.count(START), 1)
 
 
 if __name__ == "__main__":

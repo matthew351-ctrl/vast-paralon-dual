@@ -75,10 +75,16 @@ class VastRenterStopsTheAgent(Base):
         self.assertFalse(self.mstate()["took_off"]["agent"])
 
     def test_a_paralon_rental_container_is_never_stopped(self):
+        # the rental's container counts as rented before the API shows it,
+        # so the agent stays up too: it runs the coming reclaim (the fleet's
+        # rule: a rental label holds the agent's stop)
         d = FakeDocker().add("r1", "ghcr.io/paraloncloud/jupyter:latest",
                              "paralon-rental-abc", paralon_type="rental")
-        self.ctl(FakeVast(running=1), FakeParalon(available=False), d).poll()
-        self.assertEqual(d.writes, [("stop", ["agent1"])])
+        c = self.ctl(FakeVast(running=1), FakeParalon(available=False), d)
+        c.poll()
+        self.assertEqual(d.writes, [])
+        self.assertIn("stays up until the Paralon rental ends",
+                      " | ".join(msg for _, msg in c.pass_decisions))
 
     def test_vast_containers_are_never_stopped(self):
         d = FakeDocker().add("v1", "pytorch/pytorch:latest", "C.123")

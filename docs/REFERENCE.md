@@ -415,10 +415,11 @@ read holds on its own.
    the renter's GPU memory for Docker's whole stop timeout. (Without a Vast
    renter those containers are left running, but they hold Vast's relist:
    see rule 3.) While a Paralon rental is being reclaimed the agent stays
-   up, because it runs the reclaim; it is stopped once the rental has ended.
-   Its other containers are killed even then, whatever the API says of the
-   node, and with `agent_control: none` too (the agent itself is left
-   alone there).
+   up, because it runs the reclaim (a rental counts from its container on
+   the machine, before the API shows it); it is stopped once the rental has
+   ended. Its other containers are killed even then, whatever the API says
+   of the node, and with `agent_control: none` too (the agent itself is
+   left alone there).
    A Paralon rental's container and Vast's containers are never touched. If
    Docker restarts and brings the agent back during the rental, the next pass
    stops it again.
@@ -442,7 +443,10 @@ read holds on its own.
    **For the Paralon agent a stored instance is a renter** (since
    Unreleased): the agent is stopped and the containers it started are
    killed as for a running renter, and it is started again only once
-   nothing is stored. No `fast_poll_s` passes while one is stored.
+   nothing is stored. No `fast_poll_s` passes while one is stored. Beside a
+   live Paralon rental (the API's, or its container) a stored instance
+   kills nothing and the agent stays up: no renter's process is on the GPU
+   yet, and the rental's own sidecars are Paralon containers too.
 2. **Paralon rented, no Vast renter** (dual mode): per `on_paralon_rental`.
    "Rented" is the API's `rented` **or** a Paralon rental container running
    on the machine (the API can lag it by a minute):
@@ -460,7 +464,7 @@ read holds on its own.
    machine is **recovering**: passes run every `fast_poll_s` (5 s) until the
    GPU is actually free (no compute process, at most `gpu_free_mib` in use)
    and has stayed free, with no Vast renter, on every pass for 2 minutes
-   (each pass reads Vast afresh; a renter, a stored instance, a busy GPU,
+   and at least 3 passes (each pass reads Vast afresh; a renter, a stored instance, a busy GPU,
    an unreadable machine, an unreadable Vast or Paralon read, or an idle gap
    of over 30 s -- or 3 x `fast_poll_s` -- between the end of one pass and
    the start of the next starts the 2 minutes again, and so does a restart;
@@ -472,13 +476,16 @@ read holds on its own.
    agent is down again within 10 minutes, even after a read showed it
    running) is retried after 10 minutes, doubling to 6 hours, with one
    warning notification until the agent has run 10 minutes; no
-   `fast_poll_s` passes meanwhile. Then it waits
+   `fast_poll_s` passes meanwhile. An agent you stop by hand within 10
+   minutes of the tool's start is treated as a failed start and started
+   again after the back-off; after 10 minutes it is left alone. Then it waits
    until the node shows online on Paralon (a fresh `GET /nodes` once a
    minute, as Paralon's docs advise),
    and only then sets it available. These flags live in the
    state file, saved before each unlist/pause/stop and cleared only when a
    later read shows the side back, so a restart never loses one. A side you
-   unlist or pause by hand, or an agent you stop by hand, is left alone. The
+   unlist or pause by hand, or an agent you stop by hand (past its first 10
+   minutes after a start by the tool), is left alone. The
    node shows offline on Paralon while its agent is stopped, so it is made
    available again on the pass after the agent reconnects.
    After a **Paralon** rental (for a machine with `paralon_agent`), Vast is
@@ -494,13 +501,15 @@ read holds on its own.
    tenant whatever Paralon's API says`), nor for 5 minutes after the last
    one is gone (`settling until <time>`; Paralon's download and its next
    inference worker follow each other). The time it was last seen is saved
-   to the state file every pass, so a restart or a mode change does not cut
-   the wait short. This hold can last as long as the agent keeps such a
+   to the state file at most once a minute while one runs, so a restart or
+   a mode change does not cut the wait short (it may count from up to a
+   minute early: at least 4 minutes). This hold can last as long as the agent keeps such a
    container running; it uses the normal pass interval, not `fast_poll_s`,
    and warns once when it has held the relist for 10 minutes. If the node
    disappears from `GET /nodes` (deleted, or re-created with a new id), the
-   Vast machine this tool unlisted is relisted, but only under the same
-   hold, and not while the machine is unreadable. A Vast renter arriving still
+   Vast machine this tool unlisted is relisted, but only once the hand-back
+   is safe as above: no rental container, no Paralon tenant or settle, the
+   GPU free, the machine readable (and the 10-minute warning applies). A Vast renter arriving still
    kills those containers at once (rule 1). Why: on a fleet machine Vast was
    relisted under a running `paralon-inference-*` container that Paralon's
    API did not report, and Vast's own bandwidth test then ran out of GPU

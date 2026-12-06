@@ -13,7 +13,8 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
   can reach a renter's GPU and containers, so a hand-over from one Vast
   renter to the next must not start it in the gap.
   - The start waits until the machine reads no Vast renter and the GPU free
-    on consecutive passes for 120 s, each pass with its own Vast read. A
+    on consecutive passes for 120 s and at least 3 passes, each pass with
+    its own Vast read. A
     renter, a busy GPU, an unreadable machine, an unreadable Vast or
     Paralon read, an idle gap of over 30 s between the end of one pass and
     the start of the next (3 x `fast_poll_s` if that is more) or a restart
@@ -29,14 +30,20 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
     with ONE warning notification until the agent has run 10 minutes (it
     was one a pass, rate-limited to one per 10 minutes). No `fast_poll_s`
     passes while it backs off. A stop of ours under a new renter is not a
-    failed start.
+    failed start; a stop by hand within 10 minutes of a start is (the agent
+    is started again after the back-off).
   - **A stored Vast instance is a renter for the agent**: it is stopped
     (and the containers it started killed) while an instance is stored,
     and started only once none is (it could resume onto the GPU at any
-    moment). No `fast_poll_s` passes while one is stored.
-  - Under a Vast renter, the agent's other containers (inference worker,
-    download, benchmark) are killed whatever the API says: while a Paralon
-    rental is reclaimed only the agent itself stays up, and with
+    moment). No `fast_poll_s` passes while one is stored. Beside a live
+    Paralon rental (the API's, or its container before the API shows it) a
+    stored instance kills nothing and the agent stays up: no renter's
+    process is on the GPU yet, and the rental's sidecars are Paralon
+    containers too.
+  - Under a running Vast renter, the agent's other containers (inference
+    worker, download, benchmark) are killed whatever the API says: while a
+    Paralon rental runs (the API, or its container before the API shows it)
+    only the agent itself stays up to run the reclaim, and with
     `agent_control: none` they are killed too (the agent is left alone).
   - An unreadable machine under a Vast renter already notified (`cannot
     read the machine`, at once, then at most every 10 minutes); now tested.
@@ -53,15 +60,19 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
   - While one runs, a Vast relist this tool owes and the host's idle job
     start both hold: `hold: not relisting Vast yet -- a Paralon container
     runs on the machine (<name>): a tenant whatever Paralon's API says`.
-    The relist after the node disappears from `GET /nodes` holds the same
-    way, and on an unreadable machine.
+    The relist after the node disappears from `GET /nodes` holds like the
+    hand-back after a rental: a rental container, a Paralon tenant, a busy
+    GPU or an unreadable machine; its "relisting" warning comes only when
+    it relists.
   - And for 5 minutes after the last one is gone (`settling until <time>`):
     Paralon's download and its next inference worker follow each other.
-    The time one was last seen is saved to the state file every pass
-    (`tenant_seen_at`), so a restart or a mode change does not cut the
-    settle short; a clock stepped back settles from now. A saved time
-    that is not a finite number is ignored.
-  - A relist held this way for 10 minutes warns once per hold.
+    The time one was last seen is saved to the state file
+    (`tenant_seen_at`) at most once a minute while one runs, so a restart
+    or a mode change does not cut the settle short (it counts from up to
+    a minute early: at least 4 minutes); a clock stepped back settles from
+    now. A saved time that is not a finite number is ignored.
+  - A relist held this way for 10 minutes warns once per hold (the
+    node-missing relist too).
   - An unreadable machine holds as before. The hold runs at the normal pass
     interval, not `fast_poll_s` (it can last hours).
   - Unchanged: a Vast renter arriving still kills those containers at once
