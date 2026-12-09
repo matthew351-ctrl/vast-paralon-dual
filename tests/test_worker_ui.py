@@ -27,7 +27,7 @@ class Page(unittest.TestCase):
             self.assertIn(k, shown)
             self.assertIn('"cfg.%s":' % k, PAGE)
         f = {x["key"]: x for g in settings.schema()["groups"] for x in g["fields"]}
-        self.assertEqual(f["serve_hold"]["options"], ["pause", "stop", "off"])
+        self.assertEqual(f["serve_hold"]["options"], ["stop", "pause", "off"])
 
     def test_the_details_show_workers_and_the_margin(self):
         d = js_function("details")

@@ -221,8 +221,8 @@ class FakeDocker:
         for cid in ids:
             self.get(cid).running = False
 
-    def kill(self, ids):
-        self.writes.append(("kill", list(ids)))
+    def kill(self, ids, then=""):
+        self.writes.append(("kill", list(ids)) + ((then,) if then else ()))
         if self.fail_write:
             raise AgentError("docker kill exited 1")
         for cid in ids:

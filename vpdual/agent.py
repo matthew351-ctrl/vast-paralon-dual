@@ -474,11 +474,14 @@ class DockerHost:
         if ids:
             self._docker("stop", "-t", str(STOP_GRACE_S), *ids)
 
-    def kill(self, ids):
+    def kill(self, ids, then=""):
         """The agent's leftovers (inference, model download, benchmark): no
         grace -- the inference worker ignores SIGTERM, so a stop would wait
-        Docker's whole timeout while it holds the GPU's memory."""
-        if ids:
+        Docker's whole timeout while it holds the GPU's memory. `then`
+        (v0.11.0, the serve hold): a shell line run on the machine after."""
+        if ids and then:
+            self._pause("kill", ids, then)
+        elif ids:
             self._docker("kill", *ids)
 
     def start(self, cid):

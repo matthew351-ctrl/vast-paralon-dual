@@ -58,9 +58,16 @@ Set the Paralon node to **spot** for dual mode.
 An idle Paralon inference worker may share the machine with a Vast listing
 and your idle job only while the card keeps **3000 MiB free** (configurable):
 Vast's own bandwidth test fails on a nearly full card and Vast then delists
-the machine. A worker that starts serving pauses your idle job within about
+the machine. A worker that starts serving stops your idle job within about
 half a second and takes the machine off Vast until it has been idle for 3
-minutes. Details: [Paralon's workers in dual mode](docs/REFERENCE.md#paralons-workers-in-dual-mode-v0110).
+minutes. 
+
+> **Warning:** never set `serve_hold` to `pause` for a Vast default job: Vast
+> destroys a default-job container left `docker pause`d, and your idle job is
+> gone. The tool refuses to pause a `C.<id>` job and stops it instead; `pause`
+> is for a plain Docker idle job you run yourself.
+
+Details: [Paralon's workers in dual mode](docs/REFERENCE.md#paralons-workers-in-dual-mode-v0110).
 
 ## Get help
 

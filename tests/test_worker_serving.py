@@ -1,6 +1,8 @@
 """v0.11.0 behaviour 2: a SERVING Paralon worker (its own GPU use at or over
-worker_busy_pct) gets the card -- the host's idle job is frozen with docker
-pause (the serve watch within ~0.5 s of its reading; the pass as fallback),
+worker_busy_pct) gets the card -- the host's idle job is held with docker
+kill -- docker pause only as an opt-in, never a Vast default job, which
+Vast destroys when left paused (the serve watch within ~0.5 s of its
+reading; the pass as fallback),
 its tune reverted first thing after (serve_revert_command), and Vast is
 unlisted (owner ruling: protect Paralon's requests). Released once every
 worker has been under it for worker_release_s; no extra 5-minute settle."""
@@ -58,23 +60,46 @@ class Base(TempDirMixin, unittest.TestCase):
 
 
 class PassHold(Base):
-    def test_serving_pauses_reverts_and_unlists_then_releases_and_relists(self):
+    def test_serving_kills_reverts_and_unlists_then_restarts_and_relists(self):
         v, p, d = self.setup_machine(util=55.0)
-        c = self.ctl(v, p, d, serve_revert_command="sudo -n nvidia-smi -rgc",
-                     serve_restore_command="my-tune --apply")
+        c = self.ctl(v, p, d, serve_revert_command="sudo -n nvidia-smi -rgc")
         c.poll()
-        self.assertEqual(d.writes, [("pause", ["m1"], "sudo -n nvidia-smi -rgc")])
+        self.assertEqual(d.writes, [("kill", ["m1"], "sudo -n nvidia-smi -rgc")])
+        self.assertEqual(self.mstate()["idle_job"],
+                         [{"kind": "docker", "id": "m1", "name": "my-miner"}])
         self.assertIn(UNLIST, v.writes)
-        self.assertIn("serving: hold the host's idle job (my-miner) with docker pause, "
+        self.assertIn("serving: hold the host's idle job (my-miner) with docker kill, "
                       "then revert its tune", self.said(c))
         d.workers.pmon = {4242: 1.0}                 # done serving
         self.step(c, d, 120)                         # 120 s < release 180 s
-        self.assertEqual([w[0] for w in d.writes], ["pause"])
+        self.assertEqual([w[0] for w in d.writes], ["kill"])
         self.assertEqual([w[0] for w in v.writes], ["unlist"])
         self.step(c, d, 61)                          # past the release window
-        self.assertEqual(d.writes[-1], ("unpause", ["m1"], "my-tune --apply"))
+        self.assertEqual(d.writes[-1], ("start", "m1"))
         self.assertEqual([w[0] for w in v.writes], ["unlist", "list"])   # no 300 s settle
         self.assertIsNone(self.mstate()["tenant_seen_at"])
+
+    def test_a_vast_default_job_is_killed_and_stopped_through_vast_never_paused(self):
+        for hold in ("stop", "pause"):
+            with self.subTest(hold=hold):
+                v, p, d = FakeVast(), FakeParalon(), FakeDocker()
+                v.add_job(777)
+                d.add("j1", "me/miner:1", "C.777").add(*INFER)
+                d.workers = read(70.0)
+                self.ctl(v, p, d, serve_hold=hold).poll()
+                self.assertEqual(d.writes, [("kill", ["j1"])])
+                self.assertIn(("stop_instance", 777), v.writes)
+                self.tearDown()
+                self.setUp()
+
+    def test_pause_is_opt_in_for_a_plain_container(self):
+        v, p, d = self.setup_machine(util=55.0)
+        c = self.ctl(v, p, d, serve_hold="pause", serve_restore_command="my-tune --apply")
+        c.poll()
+        self.assertEqual(d.writes, [("pause", ["m1"])])
+        d.workers.pmon = {4242: 1.0}
+        self.step(c, d, 181)
+        self.assertEqual(d.writes[-1], ("unpause", ["m1"], "my-tune --apply"))
 
     def test_a_restart_leaves_no_paused_job_behind(self):
         v, p, d = self.setup_machine(util=2.0)
@@ -87,13 +112,8 @@ class PassHold(Base):
         v, p, d = self.setup_machine(util=80.0)
         v.running = 1
         self.ctl(v, p, d).poll()
+        self.assertNotIn(("kill", ["m1"]), d.writes)
         self.assertNotIn("pause", [w[0] for w in d.writes])
-
-    def test_serve_hold_stop_uses_the_tenant_stop(self):
-        v, p, d = self.setup_machine(util=80.0)
-        self.ctl(v, p, d, serve_hold="stop").poll()
-        self.assertEqual(d.writes, [("stop", ["m1"])])
-        self.assertIn(UNLIST, v.writes)
 
     def test_serve_hold_off_leaves_the_job_but_still_unlists(self):
         v, p, d = self.setup_machine(util=80.0)
@@ -114,14 +134,15 @@ class WatchHold(Base):
         self.assertFalse(self.tick(c, 4.0))
         self.assertEqual(d.writes, [])
         self.assertTrue(self.tick(c, 30.0))
-        self.assertEqual(d.writes, [("pause", ["m1"])])
+        self.assertEqual(d.writes, [("kill", ["m1"])])
+        self.assertEqual(self.mstate()["idle_job"][0]["id"], "m1")
         self.assertIn("[the serve watch]", self.mstate()["decisions"][-1]["msg"])
         self.assertTrue(c.bursting)
         # the next pass (its own pmon reads idle again) still counts it serving
         d.workers = read(3.0)
         c.poll()
         self.assertIn(UNLIST, v.writes)
-        self.assertNotIn("unpause", [w[0] for w in d.writes])
+        self.assertNotIn(("start", "m1"), d.writes)
 
     def test_unread_and_unarmed_do_nothing(self):
         v, p, d = self.setup_machine()

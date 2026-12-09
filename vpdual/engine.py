@@ -1505,8 +1505,7 @@ class Controller:
         # a tenant rule 1 killed in this pass.
         killed = self._killed_pass.get(mid, ())
         hold = set(judged.holds_idle_job)
-        if self.cfg.serve_hold != "stop":
-            hold -= set(judged.serving)      # held by the pause, or not at all (off)
+        hold -= set(judged.serving)          # held by the serve hold, or not at all (off)
         tenants = [c for c in leftovers(machine.containers)
                    if c.id not in killed and c.name in hold]
         if (tenants and not vast_renter and not stored
@@ -1533,12 +1532,11 @@ class Controller:
     # -- the serve hold (v0.11.0) ----------------------------------------
     def _serve_hold(self, m, machine, judged, renter):
         """While a Paralon worker serves (workers.py), the host's idle job is
-        frozen with `docker pause` (serve_hold "pause"), then
-        serve_revert_command runs: the worker gets the card at stock. The
-        serve watch does this within ~0.5 s of its reading; the pass is the
-        fallback. Never under a Vast renter (running or stored): the job is
-        Vast's business then."""
-        if self.cfg.serve_hold != "pause" or renter:
+        held (_hold_idle), then serve_revert_command runs: the worker gets
+        the card at stock. The serve watch does this within ~0.5 s of its
+        reading; the pass is the fallback. Never under a Vast renter
+        (running or stored): the job is Vast's business then."""
+        if self.cfg.serve_hold == "off" or renter:
             return True
         if judged.relaxed or judged.serving:
             self._ensure_serve_watch(m)   # watching BEFORE a worker serves
@@ -1547,32 +1545,66 @@ class Controller:
         running = machine.idle_jobs(self.cfg.idle_job_images)
         if not running:
             return True
-        return self._pause_idle(m, running, judged.serving)
+        ok = self._hold_idle(m, running, judged.serving)
+        for c in machine.containers:          # off the card for the rest of the pass
+            if c in running:
+                c.running = False
+        return ok
 
-    def _pause_idle(self, m, jobs, serving, by="the pass", failed=None):
-        """`failed`: the pause was already sent (the serve watch): None = it
-        worked, else its AgentError; only the decision is made here."""
-        names = ", ".join(c.name for c in jobs)
+    def _hold_split(self, jobs):
+        """(to pause, to kill). serve_hold "stop" (the default) kills them
+        all. "pause" pauses only a plain Docker idle job: Vast DESTROYS a
+        default-job container (C.<id>) left paused, so that one is killed
+        and stopped through Vast whatever the setting."""
+        if self.cfg.serve_hold != "pause":
+            return [], list(jobs)
+        return ([c for c in jobs if not VAST_NAME_RE.match(c.name)],
+                [c for c in jobs if VAST_NAME_RE.match(c.name)])
+
+    def _send_hold(self, m, jobs):
+        """The hold's Docker write, at once: `docker kill` (or `docker
+        pause`), then serve_revert_command. None, or the AgentError."""
+        pause, kill = self._hold_split(jobs)
+        host, then = self.docker(m.paralon_agent), self.cfg.serve_revert_command
+        try:
+            if pause:
+                host.pause([c.id for c in pause], "" if kill else then)
+            if kill:
+                host.kill([c.id for c in kill], then)
+        except AgentError as exc:
+            return exc
+        return None
+
+    def _hold_idle(self, m, jobs, serving, by="the pass", failed=None):
+        """Hold the idle job for a serving worker. A killed job is owed its
+        start (the `idle_job` list) and a Vast default job is also stopped
+        through Vast (`vastai stop instance`), so Vast's daemon does not
+        start it again beside the worker; both come back after the release
+        like any held idle job. `failed`: the serve watch already sent the
+        write (None = it worked); else the pass sends it, owed entries saved
+        first."""
+        pause, kill = self._hold_split(jobs)
+        how = " and ".join(x for x in (
+            "docker pause" if pause else "", "docker kill" if kill else "") if x)
         self._decide(m, f"Paralon worker {', '.join(serving)} serving: hold the host's "
-                     f"idle job ({names}) with docker pause"
+                     f"idle job ({', '.join(c.name for c in jobs)}) with {how}"
                      + (", then revert its tune (serve_revert_command)"
                         if self.cfg.serve_revert_command else "") + f" [{by}]")
         if self.writes_off:
             return True
+        for c in kill:
+            if not VAST_NAME_RE.match(c.name):
+                self._owe_idle(m, "docker", c.id, c.name)
         if by == "the pass":
-            failed = self._send_pause(m, jobs)
+            failed = self._send_hold(m, jobs)
         if failed is not None:
-            self._decide(m, f"idle job pause failed, will retry: {failed}", logging.WARNING)
+            self._decide(m, f"idle job hold failed, will retry: {failed}", logging.WARNING)
             return False
+        vast_jobs = [c.name for c in kill if VAST_NAME_RE.match(c.name)]
+        if vast_jobs:
+            return self._stop_vast_idle_job(
+                m, vast_jobs, f"Paralon worker {', '.join(serving)} serving")
         return True
-
-    def _send_pause(self, m, jobs):
-        try:
-            self.docker(m.paralon_agent).pause([c.id for c in jobs],
-                                               self.cfg.serve_revert_command)
-        except AgentError as exc:
-            return exc
-        return None
 
     def _serve_release(self, m, machine, judged):
         """Unpause the idle job once no worker serves and nothing else holds
@@ -1608,11 +1640,11 @@ class Controller:
         """The serve watch's reading on `target` (about once a second): the
         running containers and the workers' own GPU use. A worker at or over
         worker_busy_pct -- or one whose use is unread -- freezes the host's
-        running idle job AT ONCE (no lock: `docker pause` is idempotent and a
-        pass releases a stale one), then records it under the pass lock and
+        running idle job AT ONCE (no lock: the card is the worker's first),
+        then records it -- the owed start, a Vast stop -- under the pass lock and
         returns True (the caller wakes a pass: the Vast unlist). Never beside
         a Vast renter's container; an unread use is left to the pass."""
-        if self.cfg.serve_hold != "pause" or self.writes_off:
+        if self.cfg.serve_hold == "off" or self.writes_off:
             return False
         now = self.clock()
         idle = self.cfg.idle_job_images
@@ -1633,11 +1665,11 @@ class Controller:
             jobs = ms.idle_jobs(idle)
             if not serving or not jobs or ms.vast_running(idle):
                 continue
-            failed = self._send_pause(m, jobs)      # first: the card is the worker's
+            failed = self._send_hold(m, jobs)       # first: the card is the worker's
             with self.locked():
                 self.reload()
-                ok = self._pause_idle(m, jobs, serving, by="the serve watch",
-                                      failed=failed)
+                ok = self._hold_idle(m, jobs, serving, by="the serve watch",
+                                     failed=failed)
                 self._save()
             self.burst(f"a Paralon worker serves on {target}")
             return ok

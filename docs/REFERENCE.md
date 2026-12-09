@@ -601,7 +601,7 @@ judges every Paralon container other than the agent and a rental:
 | --- | --- | --- | --- | --- |
 | relaxed | a worker past `worker_warm_s` (180 s), its own use under `worker_busy_pct` (10 %), the card keeping `worker_free_vram_mib` (3000 MiB) free -- plus `idle_job_reserve_mib` (512) while the idle job is not running; a sidecar beside such a worker | stays listed | runs beside it | none |
 | loading | a younger worker that does not serve; a `paralon-hf-download-*` / `paralon-netprobe-*` / `paralon-netguard-*` sidecar in its first 180 s (or beside a loading worker) | stays listed | held | none |
-| serving | a worker's own use at or over `worker_busy_pct`, until every worker has been under it for `worker_release_s` (180 s) | unlisted | paused (`serve_hold`) | the release window |
+| serving | a worker's own use at or over `worker_busy_pct`, until every worker has been under it for `worker_release_s` (180 s) | unlisted | stopped at once (`serve_hold`) | the release window |
 | render | a `blender-render` container | stays listed (`render_unlists_vast`) | held | none |
 | tenant | anything else; any unread reading; a machine with more than one GPU | unlisted | stopped | 5 minutes |
 
@@ -613,15 +613,22 @@ GPU reading is unread before it counts as a tenant.
 **The serve hold.** While a worker is relaxed beside the idle job, one
 serve watch per machine (one shell, local or one ssh) reads the workers'
 own use about once a second. At a reading at or over the threshold it runs
-`docker pause` on the idle job at once -- every process frozen, the
-container still up -- and then `serve_revert_command` (your stock-clock /
-power-limit line), and wakes a pass, which unlists Vast. The pass makes the
-same hold if the watch missed it. Once every worker has been under the
-threshold for `worker_release_s`, the pass runs `docker unpause` and then
-`serve_restore_command`, and Vast is relisted without a further settle. A
-paused idle job found with nothing serving (after a restart, say) is
-released the same way. `serve_hold: "stop"` stops the idle job like a
-tenant instead; `"off"` leaves it running. Never under a Vast renter.
+`docker kill` on the idle job at once (`serve_hold: "stop"`, the default)
+and then `serve_revert_command` (your stock-clock / power-limit line), and
+wakes a pass, which unlists Vast. The job's start is owed in the
+`idle_job` list first; a Vast default job is also stopped through `vastai
+stop instance`, so Vast's daemon does not start it again beside the
+worker. The pass makes the same hold if the watch missed it. Once every
+worker has been under the threshold for `worker_release_s`, the job is
+started again like any held idle job, and Vast is relisted without a
+further settle.
+
+`serve_hold: "pause"` is an opt-in: `docker pause` / `docker unpause` (then
+`serve_restore_command`) for a **plain Docker** idle job only. **Vast
+destroys a default-job container left `docker pause`d** -- a `C.<id>` job is
+therefore always stopped as above. A paused idle job found with nothing
+serving (after a restart, say) is unpaused. `"off"` leaves the job running.
+Never under a Vast renter.
 
 **A Vast renter on a spot node.** The pause is sent first, as always; on a
 SPOT node Paralon's own agent then stops its workers (~2 s). The pass
@@ -711,7 +718,7 @@ the tool does not list the machine and logs `hold: cannot relist Vast: ...`.
 | `worker_relax` | dual mode: an idle Paralon inference worker is no tenant (default `true`; `false` = 0.10.0) -- see Paralon's workers in dual mode |
 | `worker_free_vram_mib`, `idle_job_reserve_mib` | the free-memory margin a relaxed worker keeps (3000), plus while the idle job is not running (512) |
 | `worker_warm_s`, `worker_busy_pct`, `worker_release_s` | loading under this age (180 s); serving at or over this own GPU use (10 %); released after this long under it (180 s) |
-| `serve_hold` | `pause` (default), `stop` or `off`: how the idle job is held while a worker serves |
+| `serve_hold` | `stop` (default: `docker kill`, a Vast default job also `vastai stop instance`), `pause` (opt-in, plain Docker idle jobs only -- Vast destroys a default-job container left paused) or `off`: how the idle job is held while a worker serves |
 | `serve_revert_command`, `serve_restore_command` | shell lines run on the machine after the serve hold / its release (default none) |
 | `render_unlists_vast` | a Paralon render unlists Vast like a tenant (default `false`) |
 | `spot_pause_wait_docker_s`, `spot_pause_wait_vm_s` | under a Vast renter on a spot node, seconds Paralon's pause gets to stop its workers before they are killed (20, 5; 0 = kill at once) |

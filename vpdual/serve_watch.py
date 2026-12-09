@@ -7,7 +7,7 @@ watch per machine keeps ONE shell open on it (local, or one ssh) that prints
 a reading about once a second: the running containers, each worker's
 process ids, and `nvidia-smi pmon -c 1 -s u` (the worker's own GPU use --
 the card's total is the idle job's 100 %). Each reading goes to
-`Controller.worker_tick`, which freezes the idle job (`docker pause`, then
+`Controller.worker_tick`, which holds the idle job (`docker kill`, then
 serve_revert_command) the moment a worker's own use reaches worker_busy_pct,
 and wakes a pass (which unlists Vast). The release is the passes' job, once
 every worker has been under it for worker_release_s.

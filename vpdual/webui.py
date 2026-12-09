@@ -1289,7 +1289,7 @@ const HELP = {
     "an idle inference worker -- Vast stays listed, your idle job runs " +
     "beside it. loading: a worker warming up or its model download -- your " +
     "idle job waits, Vast stays listed. serving: the worker is answering " +
-    "Paralon's requests -- your idle job is paused and Vast unlisted until " +
+    "Paralon's requests -- your idle job is stopped and Vast unlisted until " +
     "it has been idle 3 minutes. render: your idle job waits, Vast stays " +
     "listed. tenant: anything else, or a reading that failed -- Vast is " +
     "unlisted and your idle job stopped.",
@@ -1352,8 +1352,10 @@ const HELP = {
   "cfg.worker_release_s": "Seconds every worker must stay under the busy " +
     "threshold before your idle job is released and Vast relisted.",
   "cfg.serve_hold": "How your idle job is held while a worker serves. " +
-    "pause: docker pause within about half a second. stop: stopped like " +
-    "for a tenant (slower; a Vast default job through Vast). off: not held.",
+    "stop (default): killed within about half a second and started again " +
+    "after (a Vast default job also stopped through Vast). pause: docker " +
+    "pause, for a plain Docker idle job only -- Vast destroys a default-job " +
+    "container left paused, so one is always stopped. off: not held.",
   "cfg.serve_revert_command": "A shell line run on the machine right after " +
     "the pause, e.g. to put your miner's clock and power tune back to " +
     "stock (sudo -n nvidia-smi -rgc ...). Empty: none.",

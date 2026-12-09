@@ -18,7 +18,7 @@ from .agent import AGENT_CONTROLS, UNIT_RE, valid_target
 
 POLICIES = ("unlist_vast", "keep_vast_listed")   # the default first: init offers it as 1 (v0.4.8)
 DEFAULT_POLICY = "unlist_vast"
-SERVE_HOLDS = ("pause", "stop", "off")   # Vast cannot start a renter on a Paralon-rented GPU
+SERVE_HOLDS = ("stop", "pause", "off")   # Vast cannot start a renter on a Paralon-rented GPU
 POLICY_HELP = {
     "keep_vast_listed": "Vast stays listed while Paralon is rented; a Vast "
                         "booking reclaims the Paralon spot rental.",
@@ -129,10 +129,12 @@ class Config:
     worker_warm_s: int = 180            # a younger worker / sidecar is loading
     worker_busy_pct: int = 10           # a worker's own GPU use at or over this serves
     worker_release_s: int = 180         # ... until under it this long
-    # How the host's idle job is held while a worker serves: "pause" (docker
-    # pause within ~0.5 s of the reading, by the serve watch), "stop" (the
-    # tenant stop: docker stop / vastai stop instance), "off" (not held).
-    serve_hold: str = "pause"
+    # How the host's idle job is held while a worker serves (within ~0.5 s of
+    # the serve watch's reading): "stop" (docker kill; a Vast default job
+    # also `vastai stop instance`; started again after the release), "pause"
+    # (docker pause, plain containers only: Vast DESTROYS a default-job
+    # container left paused, so that one is stopped anyway), "off".
+    serve_hold: str = "stop"
     # Shell lines run on the machine right after the hold / its release:
     # revert the idle job's clock / power tune to stock, and put it back.
     serve_revert_command: str = ""
