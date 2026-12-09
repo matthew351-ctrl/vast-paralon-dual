@@ -81,6 +81,15 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
   turns it off; never on an on-demand node, under a rental or a Vast
   renter.
 
+- **The agent running is not the node online.** When the Paralon agent
+  runs but the node reads offline for `agent_offline_warn_s` (600 s), one
+  warning goes out a spell; it names "Invalid agent image" when the
+  agent's log tail (`docker logs --tail 50`, read once at the warning)
+  shows it -- Paralon refuses an agent image it no longer approves and the
+  container keeps running. With more than one agent container on the
+  machine the warning names the running one and the newest; only the
+  newest is ever started by this tool. `0` turns it off.
+
 ## 0.10.0 — 2026-12-07
 
 Renter safety in dual mode. A Paralon tenant now takes the machine off

@@ -152,6 +152,8 @@ class Config:
     grown_worker_reset_min: int = 10
     grown_worker_reset_every_s: int = 4 * 3600
     grown_worker_wait_s: int = 60
+    # Warn once when the agent runs but the node reads offline this long; 0: never.
+    agent_offline_warn_s: int = 600
     paralon_api_key: str = field(default="", repr=False)  # never printed
 
     def machine(self, vast_machine_id):
@@ -212,7 +214,8 @@ INT_SETTINGS = ("poll_interval_s", "paralon_min_get_interval_s",
                 "grown_worker_reset_every_s", "grown_worker_wait_s")
 # Whole numbers where 0 is meaningful (none, or off).
 ZERO_INT_SETTINGS = ("idle_job_reserve_mib", "spot_pause_wait_vm_s",
-                     "spot_pause_wait_docker_s", "grown_worker_reset_min")
+                     "spot_pause_wait_docker_s", "grown_worker_reset_min",
+                     "agent_offline_warn_s")
 BOOL_SETTINGS = ("docker_events", "armed", "worker_relax", "render_unlists_vast")
 STR_SETTINGS = ("state_file", "vastai_bin", "paralon_base_url")
 

@@ -93,7 +93,8 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from .agent import (AGENT_IMAGE, AgentError, DockerHost, MachineState, PARALON_IMAGE_PREFIX,
+from .agent import (AGENT_IMAGE, AgentError, DockerControl, DockerHost, MachineState,
+                    PARALON_IMAGE_PREFIX,
                     PARALON_NAME_PREFIX, PIN_PREFIX, RENTAL, VAST_NAME_RE, agent_control,
                     leftovers)
 from .config import REQUIRED_PRICES
@@ -302,6 +303,8 @@ class Controller:
         # alone hold (a dry run, the tests).
         self.serve_watch = None
         self._serve_watches = {}
+        # machine id -> [since, warned]: the agent runs, the node reads offline
+        self._offline_since = {}
 
     # -- bookkeeping ---------------------------------------------------
     @property
@@ -655,6 +658,7 @@ class Controller:
                 ok = self._grown_reset(m, node, machine, judged) and ok
             self._pin_jupyter(m)
             self._refresh_jupyter(m, machine)
+            self._watch_offline(m, node, machine)
         # A tenant hold can last hours (an inference worker) and its settle
         # names its end: no fast passes for it, only for the GPU-free wait.
         vast_held = bool(vast_block) and not vast_off and not vm.listed
@@ -1292,6 +1296,45 @@ class Controller:
                 break
             self.sleep(SPOT_POLL_S)
         return left, self.clock() - start
+
+    # -- agent running, node offline (v0.11.0) ---------------------------
+    def _watch_offline(self, m, node, machine):
+        """The agent container runs but Paralon reads the node OFFLINE for
+        agent_offline_warn_s: one warning a spell, naming "Invalid agent
+        image" when the agent's log tail shows it (Paralon refuses an agent
+        image it no longer approves; the container keeps running). With
+        more than one agent container, which one runs is said too: only the
+        newest is ever started by this tool."""
+        mid, wait = m.vast_machine_id, self.cfg.agent_offline_warn_s
+        control = self._control(m)
+        try:
+            agent = control.agent(machine.containers) if (
+                wait and machine is not None and control.managed) else None
+        except AgentError:
+            agent = None
+        if agent is None or not agent.running or not _offline(node):
+            self._offline_since.pop(mid, None)
+            return
+        spell = self._offline_since.setdefault(mid, [self.clock(), False])
+        if spell[1] or self.clock() - spell[0] < wait:
+            return
+        spell[1] = True
+        why = ""
+        if isinstance(control, DockerControl):
+            try:
+                tail = self.docker(m.paralon_agent).logs_tail(agent.id)
+            except AgentError:
+                tail = ""
+            if "invalid agent image" in tail.lower():
+                why = (": its log says \"Invalid agent image\" -- Paralon no longer "
+                       "accepts this agent image; update the agent (Paralon's install "
+                       "command) and remove the old container")
+        agents = [c for c in machine.containers if c.is_agent]
+        many = (f" ({len(agents)} agent containers on the machine; the running one is "
+                f"{agent.name} {agent.image_ref}, the newest is {agents[0].image_ref})"
+                if len(agents) > 1 else "")
+        self._decide(m, f"the Paralon agent runs but the node has read OFFLINE for "
+                     f"{wait // 60} min+{why}{many}", logging.WARNING)
 
     # -- the grown-worker reset (v0.11.0) --------------------------------
     def _grown_reset(self, m, node, machine, judged):

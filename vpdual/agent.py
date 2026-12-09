@@ -484,6 +484,11 @@ class DockerHost:
     def start(self, cid):
         self._docker("start", cid)
 
+    def logs_tail(self, cid, lines=50):
+        """The last `lines` lines of a container's log (stdout and stderr)."""
+        return self.shell(f"docker logs --tail {int(lines)} {shlex.quote(cid)} 2>&1",
+                          "docker logs")
+
     def pause(self, ids, then=""):
         """v0.11.0 serve hold: freeze the host's idle job (`docker pause`:
         every process stopped at once, the container stays up), then run

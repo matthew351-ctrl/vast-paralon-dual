@@ -53,7 +53,7 @@ GROUPS = [
     ("Vast", ["vastai_bin"]),
     ("Paralon", ["paralon_base_url", "paralon_min_get_interval_s",
                  "paralon_max_calls_per_min", "reclaim_retry_s",
-                 "jupyter_refresh_s"]),
+                 "jupyter_refresh_s", "agent_offline_warn_s"]),
     ("Dual mode: Paralon workers", ["worker_relax", "worker_free_vram_mib",
                                     "idle_job_reserve_mib", "worker_warm_s",
                                     "worker_busy_pct", "worker_release_s",
@@ -71,7 +71,7 @@ UNITS = {"poll_interval_s": "s", "fast_poll_s": "s", "reclaim_retry_s": "s",
          "worker_warm_s": "s", "worker_busy_pct": "%", "worker_release_s": "s",
          "spot_pause_wait_vm_s": "s", "spot_pause_wait_docker_s": "s",
          "grown_worker_reset_min": "min", "grown_worker_reset_every_s": "s",
-         "grown_worker_wait_s": "s"}
+         "grown_worker_wait_s": "s", "agent_offline_warn_s": "s"}
 LISTING_UNITS = {"price_gpu": "$/h", "price_min_bid": "$/h",
                  "price_disk": "$/GB/month", "price_inetu": "$/GB",
                  "price_inetd": "$/GB", "discount_rate": "0-1",

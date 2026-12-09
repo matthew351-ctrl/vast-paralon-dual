@@ -246,6 +246,12 @@ class FakeDocker:
             return ""
         return "LoadState=%s\nActiveState=%s\n" % self.unit_state
 
+    log_text = ""
+
+    def logs_tail(self, cid, lines=50):
+        self.log_reads = getattr(self, "log_reads", 0) + 1
+        return self.log_text
+
     def pause(self, ids, then=""):
         self.writes.append(("pause", list(ids)) + ((then,) if then else ()))
         if self.fail_write:
