@@ -1,5 +1,6 @@
 """Fakes for the two sides. They record every read and write."""
 
+import copy
 import json
 import os
 import shutil
@@ -171,6 +172,7 @@ class FakeDocker:
         self.pin_lines = ["kept 526048b557bf"]
         self.fail_pin = False
         self.gpu_procs, self.gpu_mem_mib = 0, 0     # free unless a test says not
+        self.workers = None     # v0.11.0: a workers.WorkerRead; None = not read
         self.machine_reads = 0
         if agent:
             self.add("agent1", "ghcr.io/paraloncloud/agent:latest",
@@ -203,7 +205,8 @@ class FakeDocker:
         if self.fail_read:
             raise AgentError("ssh: connect timed out")
         return MachineState([Container(**vars(c)) for c in self.containers_],
-                            self.gpu_procs, self.gpu_mem_mib)
+                            self.gpu_procs, self.gpu_mem_mib,
+                            copy.deepcopy(self.workers))
 
     def containers(self):
         self.reads += 1

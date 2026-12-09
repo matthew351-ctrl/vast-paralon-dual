@@ -120,6 +120,14 @@ class Config:
     # v0.8.0: a shell command run for warnings and confirmed side changes
     # (notify.py); "" = none.
     notify_command: str = ""
+    # v0.11.0, dual mode: an IDLE Paralon inference worker is no tenant
+    # (workers.py). Off: every Paralon container is a tenant, as in 0.10.0.
+    worker_relax: bool = True
+    worker_free_vram_mib: int = 3000    # free GPU memory the relax keeps
+    idle_job_reserve_mib: int = 512     # ... plus this while the idle job is not running
+    worker_warm_s: int = 180            # a younger worker / sidecar is loading
+    worker_busy_pct: int = 10           # a worker's own GPU use at or over this serves
+    worker_release_s: int = 180         # ... until under it this long
     paralon_api_key: str = field(default="", repr=False)  # never printed
 
     def machine(self, vast_machine_id):
@@ -175,7 +183,11 @@ def _machine_list(raw, errors):
 
 INT_SETTINGS = ("poll_interval_s", "paralon_min_get_interval_s",
                 "paralon_max_calls_per_min", "reclaim_retry_s", "gpu_free_mib",
-                "fast_poll_s", "jupyter_refresh_s")
+                "fast_poll_s", "jupyter_refresh_s", "worker_free_vram_mib",
+                "worker_warm_s", "worker_busy_pct", "worker_release_s")
+# Whole numbers where 0 is meaningful (none, or off).
+ZERO_INT_SETTINGS = ("idle_job_reserve_mib",)
+BOOL_SETTINGS = ("docker_events", "armed", "worker_relax")
 STR_SETTINGS = ("state_file", "vastai_bin", "paralon_base_url")
 
 
@@ -284,7 +296,15 @@ def check_config(raw, env=None):
                               or kwargs[key] < 1):
             err(key, f"\"{key}\" must be a whole number >= 1 "
                      f"(got {kwargs[key]!r})")
-    for key in ("docker_events", "armed"):
+    for key in ZERO_INT_SETTINGS:
+        if key in kwargs and (isinstance(kwargs[key], bool)
+                              or not isinstance(kwargs[key], int)
+                              or kwargs[key] < 0):
+            err(key, f"\"{key}\" must be a whole number >= 0 "
+                     f"(got {kwargs[key]!r})")
+    if isinstance(kwargs.get("worker_busy_pct"), int) and kwargs["worker_busy_pct"] > 100:
+        err("worker_busy_pct", "\"worker_busy_pct\" is a percentage: 1-100")
+    for key in BOOL_SETTINGS:
         if key in kwargs and not isinstance(kwargs[key], bool):
             err(key, f"\"{key}\" must be true or false (no quotes)")
     imgs = kwargs.get("idle_job_images", [])

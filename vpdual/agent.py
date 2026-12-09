@@ -44,6 +44,7 @@ import re
 import shlex
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 log = logging.getLogger("vpdual.agent")
 
@@ -114,6 +115,30 @@ MACHINE_SCRIPT = (
     "echo \"mem $(printf '%s\\n' \"$m\" | awk '{s+=$1} END{print s+0}')\"; "
     "else echo 'gpu unreadable'; fi"
 )
+# v0.11.0: Paralon's containers' start times (the machine's own clock), each
+# inference worker's process ids and its own GPU use (`nvidia-smi pmon`, read
+# only while a worker runs: it takes about a second), and the free memory of
+# each GPU -- workers.judge's readings. A failure here never fails the read:
+# a missing reading is judged as unread.
+WORKERS_MARK = "---workers---"
+PMON_MARK = "---pmon---"
+WORKER_FILTER = "name=paralon-"          # a substring: the prefix is checked in Python
+WORKERS_SCRIPT = (
+    f"echo {WORKERS_MARK}; echo \"now $(date +%s)\"; "
+    f"ids=$(docker ps -q --no-trunc --filter {WORKER_FILTER}); "
+    "if [ -n \"$ids\" ]; then docker inspect -f 'started {{.Id}} {{.State.StartedAt}}' "
+    "$ids; fi; w=; "
+    "for id in $(docker ps -q --no-trunc --filter name=paralon-inference-); do w=1; "
+    "docker top \"$id\" -eo pid | awk -v id=\"$id\" 'NR>1{print \"pid\", id, $1}'; done; "
+    f"if [ -n \"$w\" ]; then echo {PMON_MARK}; nvidia-smi pmon -c 1 -s u; "
+    f"echo {PMON_MARK}; fi; "
+    "for f in $(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits); do "
+    "echo \"free $f\"; done"
+)
+# The read's exit status stays the containers' and GPU's: a failed `docker ps`
+# is a failed read, never "no containers".
+MACHINE_SCRIPT = ("{ " + MACHINE_SCRIPT + "; }; rc=$?; "
+                  "{ " + WORKERS_SCRIPT + "; } 2>/dev/null; exit $rc")
 
 
 class AgentError(Exception):
@@ -158,6 +183,7 @@ class MachineState:
     containers: list
     gpu_procs: object = None       # int, or None when nvidia-smi was unreadable
     gpu_mem_mib: object = None
+    workers: object = None         # v0.11.0: workers.WorkerRead, None = not read
 
     def _idle(self, c, idle_images):
         return any(c.image_ref.startswith(i.lower()) for i in idle_images)
@@ -197,6 +223,8 @@ class MachineState:
 
 def parse_machine(text):
     ps, _sep, gpu = text.partition(GPU_MARK)
+    gpu, sep, wtext = gpu.partition(WORKERS_MARK)
+    workers = parse_workers(wtext) if sep else None
     procs = mem = None
     for line in gpu.splitlines():
         k, _, v = line.strip().partition(" ")
@@ -207,7 +235,42 @@ def parse_machine(text):
                 mem = int(v)
     if procs is None or mem is None:
         procs = mem = None
-    return MachineState(parse_containers(ps), procs, mem)
+    return MachineState(parse_containers(ps), procs, mem, workers)
+
+
+def _epoch(stamp):
+    """Docker's StartedAt (RFC 3339, UTC, nanoseconds) -> epoch s; None if
+    it does not parse (a container never started reads 0001-01-01)."""
+    try:
+        t = datetime.strptime(stamp.strip()[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return None
+    if t.year < 2000:
+        return None
+    return t.replace(tzinfo=timezone.utc).timestamp()
+
+
+def parse_workers(text):
+    """WORKERS_SCRIPT's output (after its mark) -> workers.WorkerRead."""
+    from .workers import WorkerRead, parse_pmon
+    out = WorkerRead()
+    body, sep, rest = text.partition(PMON_MARK)
+    pmon, _sep, tail = rest.partition(PMON_MARK)
+    if sep:
+        out.pmon = parse_pmon(pmon)
+    for line in (body + "\n" + tail).splitlines():
+        f = line.split()
+        if len(f) == 2 and f[0] == "now" and f[1].isdigit():
+            out.now = float(f[1])
+        elif len(f) == 3 and f[0] == "started":
+            t = _epoch(f[2])
+            if t is not None:
+                out.started[f[1]] = t
+        elif len(f) == 3 and f[0] == "pid" and f[2].isdigit():
+            out.pids.setdefault(f[1], []).append(int(f[2]))
+        elif len(f) == 2 and f[0] == "free" and f[1].isdigit():
+            out.free_mib.append(int(f[1]))
+    return out
 
 
 def parse_containers(text):

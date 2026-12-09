@@ -34,7 +34,7 @@ import time
 from dataclasses import MISSING
 
 from .config import (DEFAULT_STATE, INT_SETTINGS, LISTING_FLAGS, NUMERIC_KEYS,
-                     POLICIES, Config, check_config, key_from_env_file)
+                     POLICIES, ZERO_INT_SETTINGS, Config, check_config, key_from_env_file)
 from .install import env_file_for
 from .state import StateStore, owes_something
 
@@ -53,11 +53,16 @@ GROUPS = [
     ("Paralon", ["paralon_base_url", "paralon_min_get_interval_s",
                  "paralon_max_calls_per_min", "reclaim_retry_s",
                  "jupyter_refresh_s"]),
+    ("Dual mode: Paralon workers", ["worker_relax", "worker_free_vram_mib",
+                                    "idle_job_reserve_mib", "worker_warm_s",
+                                    "worker_busy_pct", "worker_release_s"]),
     ("Files", ["state_file"]),
 ]
 UNITS = {"poll_interval_s": "s", "fast_poll_s": "s", "reclaim_retry_s": "s",
          "jupyter_refresh_s": "s", "paralon_min_get_interval_s": "s",
-         "paralon_max_calls_per_min": "calls/min", "gpu_free_mib": "MiB"}
+         "paralon_max_calls_per_min": "calls/min", "gpu_free_mib": "MiB",
+         "worker_free_vram_mib": "MiB", "idle_job_reserve_mib": "MiB",
+         "worker_warm_s": "s", "worker_busy_pct": "%", "worker_release_s": "s"}
 LISTING_UNITS = {"price_gpu": "$/h", "price_min_bid": "$/h",
                  "price_disk": "$/GB/month", "price_inetu": "$/GB",
                  "price_inetd": "$/GB", "discount_rate": "0-1",
@@ -80,7 +85,7 @@ def schema():
             return "select"
         t = fields[key].type
         return {bool: "bool", list: "list"}.get(t) or \
-            ("int" if key in INT_SETTINGS else "text")
+            ("int" if key in INT_SETTINGS + ZERO_INT_SETTINGS else "text")
 
     groups = [{"title": title, "fields": [
         {"key": k, "type": kind(k), "default": default(k),

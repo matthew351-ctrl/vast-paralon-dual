@@ -6,6 +6,29 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
 (`available`) and `POST /nodes/{id}/reclaim`, on
 `https://paraloncloud.com/api/v1`.
 
+## Unreleased
+
+- **An idle Paralon inference worker is no tenant** (dual mode,
+  `worker_relax`, on by default). A `paralon-inference-*` container whose
+  own GPU use (read per process with `nvidia-smi pmon -c 1 -s u`, matched to
+  the worker's processes) is under `worker_busy_pct` (10 %) once past its
+  `worker_warm_s` (180 s) warm-up leaves Vast listed and lets the host's
+  idle job run beside it -- while the card keeps `worker_free_vram_mib`
+  (3000 MiB) free, plus `idle_job_reserve_mib` (512 MiB) while the idle job
+  is not running. Under the margin it is a tenant as in 0.10.0: Vast's own
+  bandwidth test fails with cudaMalloc on a nearly full card and the
+  machine is delisted. Ported from the fleet's idle relax (W-488 / W-497).
+  - A worker still loading, and a pre-worker sidecar
+    (`paralon-hf-download-*`, `paralon-netprobe-*`, `paralon-netguard-*`)
+    for its first 180 s, hold the idle job but never unlist Vast; a hold
+    that was only a warm-up leaves no 5-minute settle behind it.
+  - Any unread reading (the GPU, a start time, a machine with more than one
+    GPU) keeps 0.10.0's tenant rule; a worker relaxed last pass rides out 4
+    unread passes in a row first, so one failed read never flaps the listing.
+  - The machine read gains one section: the Paralon containers' start times
+    (the machine's own clock), each worker's process ids, `pmon` (only while
+    a worker runs) and each GPU's free memory. It never fails the read.
+
 ## 0.10.0 — 2026-12-07
 
 Renter safety in dual mode. A Paralon tenant now takes the machine off

@@ -100,6 +100,7 @@ from .notify import Notifier
 from .paralon import ParalonError
 from .state import MAX_DECISIONS, MODES
 from .vast import VastError
+from .workers import judge, worker_utils, is_worker
 
 log = logging.getLogger("vpdual")
 
@@ -193,6 +194,10 @@ AGENT_START_HOLD_S = 600
 # 10-minute figure for both).
 AGENT_START_STUCK_S = 600
 TENANT_HOLD_WARN_S = 600
+# v0.11.0: a worker relaxed last pass rides out this many passes in a row
+# whose GPU reading is unread (one failed `nvidia-smi pmon` never flaps the
+# listing); then it is a tenant.
+RELAX_GRACE_PASSES = 4
 
 
 def _rental_ids(machine):
@@ -279,6 +284,14 @@ class Controller:
         # machine id -> {"at", "warned"}: the agent started once to run the
         # reclaim of the rental the API reads now (cleared once it reads none)
         self._reclaim_agent = {}
+        # v0.11.0 (workers.py): machine id -> {worker name: when its own GPU
+        # use was last at or over worker_busy_pct}; the judgement of this
+        # pass's machine read; the names relaxed last pass and how many
+        # passes in a row a relaxed worker's GPU use was unread.
+        self._worker_busy = {}
+        self._judged = {}
+        self._relaxed_prev = {}
+        self._relax_unread = {}
 
     # -- bookkeeping ---------------------------------------------------
     @property
@@ -567,8 +580,8 @@ class Controller:
         # says (unlike a rental, it cannot be reclaimed through the API).
         # Never under a Vast renter, running or stored; never on an unread
         # machine. Its settle only holds the relist (rule 3).
-        tenants = ([c.name for c in leftovers(machine.containers)]
-                   if machine is not None else [])
+        judged = self._judgement(m, machine)
+        tenants = judged.unlists if judged is not None else []
         tenant_off = (mode == "dual" and bool(tenants) and not paralon_rented
                       and not vast_renter and not stored)
         vast_off = mode == "paralon" or tenant_off or (
@@ -577,7 +590,7 @@ class Controller:
         if tenant_off and vm.listed:
             self._decide(m, f"a Paralon container runs on the machine ({', '.join(tenants)}) "
                          "and Paralon shows no rental: a tenant whatever the API says -- "
-                         "unlist Vast")
+                         "unlist Vast" + self._judged_why(judged, tenants))
         # After a Paralon rental, Vast is relisted only once its container is
         # gone and the GPU is free (v0.5.0); the host's idle job restarts on
         # the same condition, after the relist.
@@ -733,6 +746,45 @@ class Controller:
                          "available until it reads", logging.WARNING)
             return None
 
+    def _judgement(self, m, machine):
+        """workers.judge on this pass's machine read (cached for the pass:
+        the busy times and the unread count move once a pass). None for an
+        unread machine."""
+        if machine is None:
+            return None
+        mid = m.vast_machine_id
+        got = self._judged.get(mid)
+        if got is not None and got[0] is machine:
+            return got[1]
+        now = self.clock()
+        extra = leftovers(machine.containers)
+        busy = self._worker_busy.setdefault(mid, {})
+        workers = [c for c in extra if is_worker(c)]
+        for name in [n for n in busy if n not in {c.name for c in workers}]:
+            busy.pop(name)            # gone: a new worker of that name starts afresh
+        for name, u in worker_utils(machine.workers, workers).items():
+            if u is not None and u >= self.cfg.worker_busy_pct:
+                busy[name] = now
+        prev = self._relaxed_prev.get(mid, set())
+        unread_ok = bool(prev) and self._relax_unread.get(mid, 0) < RELAX_GRACE_PASSES
+        j = judge(extra, machine.workers, self.cfg, now=now, last_busy=busy,
+                  idle_running=machine.idle_job_running(self.cfg.idle_job_images),
+                  unread_ok=unread_ok)
+        rode = [n for n in j.relaxed if j.states[n]["util"] is None and n in prev]
+        self._relax_unread[mid] = self._relax_unread.get(mid, 0) + 1 if rode else 0
+        self._relaxed_prev[mid] = set(j.relaxed)
+        self._judged[mid] = (machine, j)
+        return j
+
+    @staticmethod
+    def _judged_why(judged, names):
+        """" (name: why; ...)" for the names the judgement has a reason for."""
+        if judged is None:
+            return ""
+        why = [f"{n}: {judged.states[n]['why']}" for n in names
+               if n in judged.states and judged.states[n]["why"]]
+        return f" ({'; '.join(why)})" if why else ""
+
     def _paralon_block(self, m, machine):
         """Why Paralon must not be made available yet (None: it may). Only for
         a machine this tool can read; others keep the API-only rules."""
@@ -764,9 +816,14 @@ class Controller:
         if not m.paralon_agent or machine is None:
             return None
         st, now = self.mstate(m), self.clock()
-        extra = leftovers(machine.containers)
+        judged = self._judgement(m, machine)
         mid = m.vast_machine_id
-        if extra:
+        if judged.serving and not judged.tenants:
+            # v0.11.0: a serving worker holds while it serves; its release
+            # window (worker_release_s) is its settle -- nothing is stamped
+            return ("a Paralon inference worker is serving ("
+                    + ", ".join(judged.serving) + ")")
+        if judged.tenants:
             # Saved (reload() reads the file each pass) at most once per
             # TENANT_SEEN_SAVE_S while one runs; the exact last sighting is
             # kept in memory and saved on the first pass with none, so the
@@ -778,7 +835,7 @@ class Controller:
                 st["tenant_seen_at"] = now
                 self._dirty = True
             return ("a Paralon container runs on the machine ("
-                    + ", ".join(c.name for c in extra)
+                    + ", ".join(judged.unlists)
                     + "): a tenant whatever Paralon's API says")
         last = self._tenant_last_seen.pop(mid, None)
         seen = st["tenant_seen_at"]
@@ -816,6 +873,9 @@ class Controller:
             # inference worker / download / benchmark. A Vast renter arriving
             # still kills them at once (rule 1, _agent).
             return tenant_block
+        judged = self._judgement(m, machine)
+        if judged.relaxed and not judged.holds_idle_job:
+            return None               # an idle worker, within the free-memory margin
         if machine.gpu_free(self.cfg.gpu_free_mib, self.cfg.idle_job_images) is not True:
             return ("the Paralon rental has ended but the GPU is not free yet "
                     f"({machine.gpu_text()})")
@@ -1274,13 +1334,20 @@ class Controller:
         # stops it too; its restart is held by the tenant and its settle. Not
         # a tenant rule 1 killed in this pass.
         killed = self._killed_pass.get(mid, ())
-        tenants = [c for c in leftovers(machine.containers) if c.id not in killed]
+        hold = set(self._judgement(m, machine).holds_idle_job)
+        tenants = [c for c in leftovers(machine.containers)
+                   if c.id not in killed and c.name in hold]
         if (tenants and not vast_renter and not stored
                 and machine.idle_jobs(self.cfg.idle_job_images)):
             return self._tenant_stop_idle_job(m, machine, tenants)
         self._idle_stop_spell.pop(mid, None)    # the job reads stopped, or no tenant
         if not self.mstate(m)["idle_job"] or paralon_rented or vast_renter:
             return True               # nothing owed, or the GPU is not ours to give
+        if tenants:
+            handback_block = handback_block or (
+                "Paralon's container(s) " + ", ".join(c.name for c in tenants)
+                + " still hold it" + self._judged_why(self._judgement(m, machine),
+                                                       [c.name for c in tenants]))
         if handback_block:
             self._decide(m, f"hold: not starting the host's idle job yet -- {handback_block}")
             return True
