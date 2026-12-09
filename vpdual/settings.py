@@ -58,7 +58,7 @@ GROUPS = [
                                     "idle_job_reserve_mib", "worker_warm_s",
                                     "worker_busy_pct", "worker_release_s",
                                     "serve_hold", "serve_revert_command",
-                                    "serve_restore_command"]),
+                                    "serve_restore_command", "render_unlists_vast"]),
     ("Files", ["state_file"]),
 ]
 UNITS = {"poll_interval_s": "s", "fast_poll_s": "s", "reclaim_retry_s": "s",

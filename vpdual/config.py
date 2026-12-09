@@ -137,6 +137,9 @@ class Config:
     # revert the idle job's clock / power tune to stock, and put it back.
     serve_revert_command: str = ""
     serve_restore_command: str = ""
+    # A Paralon render (blender-render) holds the idle job; true: it also
+    # unlists Vast, as a tenant (0.10.0).
+    render_unlists_vast: bool = False
     paralon_api_key: str = field(default="", repr=False)  # never printed
 
     def machine(self, vast_machine_id):
@@ -196,7 +199,7 @@ INT_SETTINGS = ("poll_interval_s", "paralon_min_get_interval_s",
                 "worker_warm_s", "worker_busy_pct", "worker_release_s")
 # Whole numbers where 0 is meaningful (none, or off).
 ZERO_INT_SETTINGS = ("idle_job_reserve_mib",)
-BOOL_SETTINGS = ("docker_events", "armed", "worker_relax")
+BOOL_SETTINGS = ("docker_events", "armed", "worker_relax", "render_unlists_vast")
 STR_SETTINGS = ("state_file", "vastai_bin", "paralon_base_url")
 
 

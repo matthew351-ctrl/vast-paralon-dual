@@ -45,6 +45,13 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
   `serve_hold` "stop" stops it through the tenant stop instead (slower);
   "off" leaves it running.
 
+- **A Paralon render does not unlist Vast.** A `blender-render` container
+  (Paralon stops the worker, renders a frame, restarts it) holds the host's
+  idle job but leaves Vast listed and stamps no settle; a Vast renter
+  arriving still wins the card (rule 1 kills the render). Ported from the
+  fleet's W-493 ("let Vast win during renders"). `render_unlists_vast: true`
+  keeps 0.10.0's tenant rule for it.
+
 ## 0.10.0 — 2026-12-07
 
 Renter safety in dual mode. A Paralon tenant now takes the machine off

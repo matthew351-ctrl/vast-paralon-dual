@@ -190,6 +190,13 @@ def judge(containers, read, settings, *, now, last_busy, idle_running, unread_ok
     later = []
     for c in containers:
         age = read.age(c.id) if read is not None else None
+        if is_render(c):
+            if getattr(settings, "render_unlists_vast", False):
+                put(c, TENANT, "a render (render_unlists_vast)", age=age)
+            else:
+                put(c, RENDER, "a render: the idle job is held, Vast stays listed",
+                    age=age)
+            continue
         if not relax or not (is_worker(c) or is_sidecar(c)):
             put(c, TENANT, "a Paralon container (the tenant rule)", age=age)
             continue
