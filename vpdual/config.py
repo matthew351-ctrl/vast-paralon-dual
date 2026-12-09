@@ -145,6 +145,13 @@ class Config:
     # (0: kill at once). VM rentals boot fast: the shorter wait.
     spot_pause_wait_vm_s: int = 5
     spot_pause_wait_docker_s: int = 20
+    # A worker idle this many minutes with free memory under the margin, on
+    # a SPOT node, is reset (pause -> it exits -> resume); 0: never. At most
+    # once per node per grown_worker_reset_every_s; the wait for it to exit
+    # is grown_worker_wait_s.
+    grown_worker_reset_min: int = 10
+    grown_worker_reset_every_s: int = 4 * 3600
+    grown_worker_wait_s: int = 60
     paralon_api_key: str = field(default="", repr=False)  # never printed
 
     def machine(self, vast_machine_id):
@@ -201,10 +208,11 @@ def _machine_list(raw, errors):
 INT_SETTINGS = ("poll_interval_s", "paralon_min_get_interval_s",
                 "paralon_max_calls_per_min", "reclaim_retry_s", "gpu_free_mib",
                 "fast_poll_s", "jupyter_refresh_s", "worker_free_vram_mib",
-                "worker_warm_s", "worker_busy_pct", "worker_release_s")
+                "worker_warm_s", "worker_busy_pct", "worker_release_s",
+                "grown_worker_reset_every_s", "grown_worker_wait_s")
 # Whole numbers where 0 is meaningful (none, or off).
 ZERO_INT_SETTINGS = ("idle_job_reserve_mib", "spot_pause_wait_vm_s",
-                     "spot_pause_wait_docker_s")
+                     "spot_pause_wait_docker_s", "grown_worker_reset_min")
 BOOL_SETTINGS = ("docker_events", "armed", "worker_relax", "render_unlists_vast")
 STR_SETTINGS = ("state_file", "vastai_bin", "paralon_base_url")
 

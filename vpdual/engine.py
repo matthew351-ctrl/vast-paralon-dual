@@ -650,6 +650,9 @@ class Controller:
             # the relist back (and gpu_free counts the idle job as free anyway).
             ok = self._idle_job(m, machine, paralon_rented, vast_renter,
                                 handback_block, stored) and ok
+            if (mode == "dual" and node.spot and paralon_up and not paralon_rented
+                    and not vast_renter and not stored):
+                ok = self._grown_reset(m, node, machine, judged) and ok
             self._pin_jupyter(m)
             self._refresh_jupyter(m, machine)
         # A tenant hold can last hours (an inference worker) and its settle
@@ -1254,33 +1257,97 @@ class Controller:
         quarantine rules count killed containers). Returns the containers
         still to kill: none when the pause freed the card, else the rest.
         A worker started while the node was on-demand ignores the pause."""
-        ids = {c.id for c in extra}
-        start = self.clock()
-        left = extra
-        # bounded by reads too: a clock that does not move never waits forever
-        for _ in range(int(wait_s / SPOT_POLL_S) + 2):
-            try:
-                left = [c for c in leftovers(self.docker(m.paralon_agent).containers())
-                        if c.id in ids]
-            except AgentError as exc:
-                self._decide(m, f"cannot read the machine while waiting for Paralon's "
-                             f"pause ({exc}): stop its containers now", logging.WARNING)
-                return extra
-            waited = self.clock() - start
-            if not left:
-                self._decide(m, "Vast renter: Paralon's pause stopped its containers ("
-                             + ", ".join(c.name for c in extra)
-                             + f") in {waited:.1f} s -- the card was freed by the pause, "
-                             "nothing killed")
-                return []
-            if waited >= wait_s:
-                break
-            self.sleep(SPOT_POLL_S)
+        left, waited = self._wait_gone(m, extra, wait_s)
+        if left is None:
+            self._decide(m, "cannot read the machine while waiting for Paralon's "
+                         "pause: stop its containers now", logging.WARNING)
+            return extra
+        if not left:
+            self._decide(m, "Vast renter: Paralon's pause stopped its containers ("
+                         + ", ".join(c.name for c in extra)
+                         + f") in {waited:.1f} s -- the card was freed by the pause, "
+                         "nothing killed")
+            return []
         self._decide(m, "Vast renter: Paralon's pause did not stop "
                      + ", ".join(c.name for c in left)
                      + f" within {wait_s} s (on-demand, or a worker started while the "
                      "node was on-demand): the card is freed by a kill", logging.WARNING)
         return left
+
+    def _wait_gone(self, m, cs, wait_s):
+        """Read the machine every SPOT_POLL_S, up to `wait_s`, until none of
+        `cs` runs. (still running, seconds waited); (None, s) on a failed
+        read. Bounded by reads too: a clock that does not move never waits
+        forever."""
+        ids = {c.id for c in cs}
+        start = self.clock()
+        left = list(cs)
+        for _ in range(int(wait_s / SPOT_POLL_S) + 2):
+            try:
+                left = [c for c in self.docker(m.paralon_agent).containers()
+                        if c.running and c.id in ids]
+            except AgentError:
+                return None, self.clock() - start
+            if not left or self.clock() - start >= wait_s:
+                break
+            self.sleep(SPOT_POLL_S)
+        return left, self.clock() - start
+
+    # -- the grown-worker reset (v0.11.0) --------------------------------
+    def _grown_reset(self, m, node, machine, judged):
+        """After serving, Paralon's image worker keeps nearly the whole card
+        (live: 87 MiB free of 24 GB) and the relax never comes back. On a
+        SPOT node, a worker idle for grown_worker_reset_min with free memory
+        under the margin is reset: pause the node (its agent stops the
+        worker), wait for it to exit, resume -- Paralon reloads it at its
+        normal size. Once per node per grown_worker_reset_every_s. The
+        took-off flag is on disk before the pause, so a crash between the
+        two writes is resumed by the next pass."""
+        cfg, st, now = self.cfg, self.mstate(m), self.clock()
+        if (not cfg.grown_worker_reset_min or machine is None or judged is None
+                or machine.workers is None or not judged.vram):
+            return True
+        last = st["grown_reset_at"]
+        if last is not None and 0 <= now - last < cfg.grown_worker_reset_every_s:
+            return True
+        busy = self._worker_busy.get(m.vast_machine_id, {})
+        grown = []
+        for c in leftovers(machine.containers):
+            s = judged.states.get(c.name) or {}
+            if not is_worker(c) or s.get("state") != "tenant" or s.get("util") is None \
+                    or s["util"] >= cfg.worker_busy_pct or s.get("age_s") is None:
+                continue
+            idle_for = s["age_s"] if c.name not in busy else now - busy[c.name]
+            if idle_for >= cfg.grown_worker_reset_min * 60 and judged.vram["ok"] is False:
+                grown.append(c)
+        if not grown:
+            return True
+        names = ", ".join(c.name for c in grown)
+        self._decide(m, f"Paralon worker {names} idle {cfg.grown_worker_reset_min} min+ "
+                     f"with {judged.vram['free_mib']} MiB free (< {judged.vram['need_mib']} "
+                     "MiB): reset it -- pause the spot node, wait for the worker to exit, "
+                     "resume (Paralon reloads it at its normal size)")
+        st["grown_reset_at"] = now
+        if self.writes_off:
+            return True
+        st["took_off"]["paralon"] = True
+        self._save()                  # the owed resume is on disk before the pause
+        if not self._write(m, "paralon", up=False):
+            return False
+        left, waited = self._wait_gone(m, grown, cfg.grown_worker_wait_s)
+        ok = self._write(m, "paralon", up=True)
+        if left:
+            self._decide(m, f"grown-worker reset: {', '.join(c.name for c in left)} did not "
+                         f"exit within {cfg.grown_worker_wait_s} s of the pause (a worker "
+                         "started while the node was on-demand ignores it until restarted); "
+                         "node resumed, nothing killed", logging.WARNING)
+        elif left is None:
+            self._decide(m, "grown-worker reset: the machine was unreadable during the "
+                         "wait; node resumed", logging.WARNING)
+        else:
+            self._decide(m, f"grown-worker reset: {names} exited {waited:.1f} s after the "
+                         "pause; node resumed" + ("" if ok else " (resume failed: retried)"))
+        return ok
 
     def _reclaim_start(self, m, agent, flags):
         """The start for a reclaim, or None: only for an agent this tool

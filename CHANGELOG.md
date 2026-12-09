@@ -67,6 +67,20 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
   restarted after the switch to spot: the deadline's kill covers it. The
   wait runs inside the pass (other machines wait up to that long).
 
+- **A grown worker is reset on a spot node.** After serving, Paralon's
+  image worker keeps nearly the whole card (live: 87 MiB free of 24 GB), so
+  it never reads idle within the margin again and Vast stays off. On a SPOT
+  node, a worker idle for `grown_worker_reset_min` (10) minutes with free
+  memory under the margin is reset: the node is paused (its agent stops the
+  worker), the tool waits up to `grown_worker_wait_s` (60 s) for it to
+  exit, then resumes the node, and Paralon reloads the worker at its normal
+  size. At most once per node per `grown_worker_reset_every_s` (4 h); the
+  state file gains `grown_reset_at`; the took-off flag is saved before the
+  pause, so a crash in between is resumed by the next pass. A worker that
+  ignores the pause is left (nothing killed) and the node resumed. `0`
+  turns it off; never on an on-demand node, under a rental or a Vast
+  renter.
+
 ## 0.10.0 — 2026-12-07
 
 Renter safety in dual mode. A Paralon tenant now takes the machine off

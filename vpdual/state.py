@@ -50,6 +50,9 @@ def default_machine_state():
         # machine: Vast is not relisted while one runs, nor for
         # TENANT_SETTLE_S after (engine._tenant_block).
         "tenant_seen_at": None,
+        # v0.11.0: when this tool last reset a grown Paralon worker (pause,
+        # wait, resume): at most once per grown_worker_reset_every_s.
+        "grown_reset_at": None,
         "decisions": [],
     }
 
@@ -73,7 +76,7 @@ def _clean(saved):
     tries = saved.get("relist_attempts")
     if isinstance(tries, int) and not isinstance(tries, bool) and tries > 0:
         st["relist_attempts"] = tries
-    for key in ("relist_next_at", "tenant_seen_at"):
+    for key in ("relist_next_at", "tenant_seen_at", "grown_reset_at"):
         if _finite(saved.get(key)):
             st[key] = saved[key]
     if isinstance(saved.get("decisions"), list):
