@@ -40,7 +40,7 @@ Web page: `vast-paralon-dual ui` → http://127.0.0.1:8787 (set `VPDUAL_UI_PASSW
 
 Modes per machine: `dual` (both), `vast`, `paralon`. Change them in the UI or with `mode`.
 
-## Spot vs on-demand in dual mode
+### Spot vs on-demand in dual mode
 
 Set the Paralon node to **spot** for dual mode.
 
