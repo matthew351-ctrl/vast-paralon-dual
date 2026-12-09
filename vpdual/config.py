@@ -17,7 +17,8 @@ from dataclasses import dataclass, field
 from .agent import AGENT_CONTROLS, UNIT_RE, valid_target
 
 POLICIES = ("unlist_vast", "keep_vast_listed")   # the default first: init offers it as 1 (v0.4.8)
-DEFAULT_POLICY = "unlist_vast"   # Vast cannot start a renter on a Paralon-rented GPU
+DEFAULT_POLICY = "unlist_vast"
+SERVE_HOLDS = ("pause", "stop", "off")   # Vast cannot start a renter on a Paralon-rented GPU
 POLICY_HELP = {
     "keep_vast_listed": "Vast stays listed while Paralon is rented; a Vast "
                         "booking reclaims the Paralon spot rental.",
@@ -128,6 +129,14 @@ class Config:
     worker_warm_s: int = 180            # a younger worker / sidecar is loading
     worker_busy_pct: int = 10           # a worker's own GPU use at or over this serves
     worker_release_s: int = 180         # ... until under it this long
+    # How the host's idle job is held while a worker serves: "pause" (docker
+    # pause within ~0.5 s of the reading, by the serve watch), "stop" (the
+    # tenant stop: docker stop / vastai stop instance), "off" (not held).
+    serve_hold: str = "pause"
+    # Shell lines run on the machine right after the hold / its release:
+    # revert the idle job's clock / power tune to stock, and put it back.
+    serve_revert_command: str = ""
+    serve_restore_command: str = ""
     paralon_api_key: str = field(default="", repr=False)  # never printed
 
     def machine(self, vast_machine_id):
@@ -311,6 +320,11 @@ def check_config(raw, env=None):
     if not isinstance(imgs, list) or not all(isinstance(i, str) and i for i in imgs):
         err("idle_job_images",
             "\"idle_job_images\" must be a list of image name prefixes")
+    if kwargs.get("serve_hold", "pause") not in SERVE_HOLDS:
+        err("serve_hold", "\"serve_hold\" must be one of: " + " | ".join(SERVE_HOLDS))
+    for key in ("serve_revert_command", "serve_restore_command"):
+        if not isinstance(kwargs.get(key, ""), str):
+            err(key, f"\"{key}\" must be a string (a shell line run on the machine)")
     if not isinstance(kwargs.get("notify_command", ""), str):
         err("notify_command", "\"notify_command\" must be a string (a shell "
             "command; the message is on its stdin)")

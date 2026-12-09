@@ -29,6 +29,22 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
     (the machine's own clock), each worker's process ids, `pmon` (only while
     a worker runs) and each GPU's free memory. It never fails the read.
 
+- **A serving worker gets the card.** When a worker's own GPU use reaches
+  `worker_busy_pct`, the host's idle job is frozen with `docker pause`
+  (`serve_hold`, "pause" by default) and `serve_revert_command` runs right
+  after it (put the idle job's clock / power tune back to stock), and Vast
+  is unlisted (owner ruling: serving unlists Vast to protect Paralon's
+  requests). A serve watch -- one shell per machine, started while an idle
+  worker runs beside the idle job, ended when no worker is left -- reads the
+  workers' use about once a second and pauses within ~0.5 s of the reading;
+  each pass is the fallback. Released (`docker unpause`, then
+  `serve_restore_command`) once every worker has been under the threshold
+  for `worker_release_s` (180 s); that window is the serving's settle, no
+  5-minute one follows. A paused idle job left by a restart is released by
+  the next pass. Never beside a Vast renter, running or stored.
+  `serve_hold` "stop" stops it through the tenant stop instead (slower);
+  "off" leaves it running.
+
 ## 0.10.0 — 2026-12-07
 
 Renter safety in dual mode. A Paralon tenant now takes the machine off

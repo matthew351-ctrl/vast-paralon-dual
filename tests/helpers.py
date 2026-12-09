@@ -246,6 +246,20 @@ class FakeDocker:
             return ""
         return "LoadState=%s\nActiveState=%s\n" % self.unit_state
 
+    def pause(self, ids, then=""):
+        self.writes.append(("pause", list(ids)) + ((then,) if then else ()))
+        if self.fail_write:
+            raise AgentError("docker pause exited 1")
+        for cid in ids:
+            self.get(cid).running, self.get(cid).paused = False, True
+
+    def unpause(self, ids, then=""):
+        self.writes.append(("unpause", list(ids)) + ((then,) if then else ()))
+        if self.fail_write:
+            raise AgentError("docker unpause exited 1")
+        for cid in ids:
+            self.get(cid).running, self.get(cid).paused = True, False
+
     def start(self, cid):
         self.writes.append(("start", cid))
         if self.fail_write:

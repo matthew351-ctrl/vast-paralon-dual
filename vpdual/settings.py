@@ -34,7 +34,8 @@ import time
 from dataclasses import MISSING
 
 from .config import (DEFAULT_STATE, INT_SETTINGS, LISTING_FLAGS, NUMERIC_KEYS,
-                     POLICIES, ZERO_INT_SETTINGS, Config, check_config, key_from_env_file)
+                     POLICIES, SERVE_HOLDS, ZERO_INT_SETTINGS, Config, check_config,
+                     key_from_env_file)
 from .install import env_file_for
 from .state import StateStore, owes_something
 
@@ -55,7 +56,9 @@ GROUPS = [
                  "jupyter_refresh_s"]),
     ("Dual mode: Paralon workers", ["worker_relax", "worker_free_vram_mib",
                                     "idle_job_reserve_mib", "worker_warm_s",
-                                    "worker_busy_pct", "worker_release_s"]),
+                                    "worker_busy_pct", "worker_release_s",
+                                    "serve_hold", "serve_revert_command",
+                                    "serve_restore_command"]),
     ("Files", ["state_file"]),
 ]
 UNITS = {"poll_interval_s": "s", "fast_poll_s": "s", "reclaim_retry_s": "s",
@@ -70,6 +73,7 @@ LISTING_UNITS = {"price_gpu": "$/h", "price_min_bid": "$/h",
                  "duration": "e.g. 14 days", "vol_size": "GB",
                  "vol_price": "$/GB/month"}
 LISTING_INTS = ("min_chunk", "vol_size", "end_date")
+SELECTS = {"on_paralon_rental": POLICIES, "serve_hold": SERVE_HOLDS}
 
 
 def schema():
@@ -81,7 +85,7 @@ def schema():
         return f.default if f.default is not MISSING else f.default_factory()
 
     def kind(key):
-        if key == "on_paralon_rental":
+        if key in SELECTS:
             return "select"
         t = fields[key].type
         return {bool: "bool", list: "list"}.get(t) or \
@@ -90,7 +94,7 @@ def schema():
     groups = [{"title": title, "fields": [
         {"key": k, "type": kind(k), "default": default(k),
          "unit": UNITS.get(k, ""),
-         "options": list(POLICIES) if k == "on_paralon_rental" else None}
+         "options": list(SELECTS[k]) if k in SELECTS else None}
         for k in keys]} for title, keys in GROUPS]
     listing = [{"key": k,
                 "type": "number" if k in NUMERIC_KEYS else

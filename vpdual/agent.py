@@ -157,6 +157,7 @@ class Container:
     running: bool
     paralon_type: str = ""
     config_image: str = ""     # the image NAME when `image` is a bare id
+    paused: bool = False       # v0.11.0: `docker pause`d (the serve hold); not running
 
     @property
     def image_ref(self):
@@ -200,6 +201,10 @@ class MachineState:
     def idle_jobs(self, idle_images=()):
         """The host's own idle job containers running now (`idle_job_images`)."""
         return [c for c in self.containers if c.running and self._idle(c, idle_images)]
+
+    def idle_jobs_paused(self, idle_images=()):
+        """The host's idle job containers held by `docker pause` (v0.11.0)."""
+        return [c for c in self.containers if c.paused and self._idle(c, idle_images)]
 
     def paralon_rentals(self):
         """Names of running Paralon RENTAL containers (label paralon.type=rental,
@@ -305,6 +310,7 @@ def parse_ps(text):
         out.append(Container(id=parts[0].strip(), image=parts[1].strip(),
                              name=parts[2].strip(),
                              running=parts[3].strip().lower() == "running",
+                             paused=parts[3].strip().lower() == "paused",
                              paralon_type=label_value(parts[4] if len(parts) > 4
                                                       else "")))
     return out
@@ -477,3 +483,22 @@ class DockerHost:
 
     def start(self, cid):
         self._docker("start", cid)
+
+    def pause(self, ids, then=""):
+        """v0.11.0 serve hold: freeze the host's idle job (`docker pause`:
+        every process stopped at once, the container stays up), then run
+        `then` (serve_revert_command) on the machine."""
+        self._pause("pause", ids, then)
+
+    def unpause(self, ids, then=""):
+        """Release the serve hold, then run `then` (serve_restore_command)."""
+        self._pause("unpause", ids, then)
+
+    def _pause(self, verb, ids, then):
+        if not ids:
+            return
+        line = "docker " + verb + " " + " ".join(shlex.quote(i) for i in ids)
+        if then:
+            # the command runs whatever the pause did; the pause's status is kept
+            line = f"{line}; rc=$?; {{ {then} ; }} >/dev/null 2>&1; exit $rc"
+        self.shell(line, f"docker {verb}")

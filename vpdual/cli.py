@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from . import __version__, doctor
+from . import __version__, doctor, serve_watch
 from . import settings
 from .config import ConfigError, config_path, load_config
 from .docker_events import start_watcher
@@ -66,6 +66,11 @@ def cmd_run(ctl, cfg):
                           ctl.container_started(t, name, image, ptype))
         if not targets:
             start_watcher(wake)      # no machine reachable: wake-only, local
+    if not ctl.dry_run:
+        # v0.11.0: the serve watch, started by a pass that sees an idle
+        # Paralon worker beside the host's idle job (engine._serve_hold)
+        ctl.serve_watch = lambda t: serve_watch.start(
+            t, lambda cs, read, t=t: ctl.worker_tick(t, cs, read), wake)
     for m in cfg.machines:
         log.info("watching Vast machine %s + Paralon node %s (mode %s)",
                  m.vast_machine_id, m.paralon_node_id,
