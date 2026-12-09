@@ -6,7 +6,26 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
 (`available`) and `POST /nodes/{id}/reclaim`, on
 `https://paraloncloud.com/api/v1`.
 
-## Unreleased
+## 0.11.0 — 2026-12-09
+
+Paralon's own workers in dual mode, judged one by one. An idle inference
+worker no longer takes the machine off Vast, a serving one gets the card
+within about half a second, and on a spot node Paralon's own pause frees
+the card for a Vast renter before anything is killed. No change to the
+config format beyond new optional keys (all defaulted); the state file
+gains `grown_reset_at`; `GET /api/status` only gains `machine.workers` and
+`machine.vram`.
+
+Upgrade notes:
+- **Dual mode now keeps Vast listed beside an idle Paralon inference
+  worker** (`worker_relax`, default on) while the card keeps 3000 MiB free.
+  Set `"worker_relax": false` to keep 0.10.0's behaviour.
+- **A serving worker pauses your idle job** (`docker pause`) and unlists
+  Vast. If your idle job is tuned (clocks, power limit), set
+  `serve_revert_command` / `serve_restore_command`; this tool does not know
+  your tune.
+- **Use a spot node.** On-demand nodes keep 0.10.0's immediate kill under a
+  Vast renter, and get no grown-worker reset.
 
 - **An idle Paralon inference worker is no tenant** (dual mode,
   `worker_relax`, on by default). A `paralon-inference-*` container whose
