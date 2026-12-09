@@ -588,6 +588,63 @@ price, a failed write) does not hold the idle job.
 
 Switching modes does not end a rental already running on either side.
 
+### Paralon's workers in dual mode (v0.11.0)
+
+Paralon's agent keeps an inference worker (`paralon-inference-*`) up for
+hours on a node that waits for requests. Each pass reads, on the machine
+itself, every Paralon container's start time (the machine's clock), each
+worker's process ids (`docker top`), the workers' own GPU use (`nvidia-smi
+pmon -c 1 -s u`, only while a worker runs) and each GPU's free memory, and
+judges every Paralon container other than the agent and a rental:
+
+| verdict | when | Vast | your idle job | settle after |
+| --- | --- | --- | --- | --- |
+| relaxed | a worker past `worker_warm_s` (180 s), its own use under `worker_busy_pct` (10 %), the card keeping `worker_free_vram_mib` (3000 MiB) free -- plus `idle_job_reserve_mib` (512) while the idle job is not running; a sidecar beside such a worker | stays listed | runs beside it | none |
+| loading | a younger worker that does not serve; a `paralon-hf-download-*` / `paralon-netprobe-*` / `paralon-netguard-*` sidecar in its first 180 s (or beside a loading worker) | stays listed | held | none |
+| serving | a worker's own use at or over `worker_busy_pct`, until every worker has been under it for `worker_release_s` (180 s) | unlisted | paused (`serve_hold`) | the release window |
+| render | a `blender-render` container | stays listed (`render_unlists_vast`) | held | none |
+| tenant | anything else; any unread reading; a machine with more than one GPU | unlisted | stopped | 5 minutes |
+
+Why the margin: Vast runs its own bandwidth test on a listed machine every
+few minutes; on a nearly full card it fails with cudaMalloc and Vast hides
+the machine. A worker relaxed last pass rides out 4 passes in a row whose
+GPU reading is unread before it counts as a tenant.
+
+**The serve hold.** While a worker is relaxed beside the idle job, one
+serve watch per machine (one shell, local or one ssh) reads the workers'
+own use about once a second. At a reading at or over the threshold it runs
+`docker pause` on the idle job at once -- every process frozen, the
+container still up -- and then `serve_revert_command` (your stock-clock /
+power-limit line), and wakes a pass, which unlists Vast. The pass makes the
+same hold if the watch missed it. Once every worker has been under the
+threshold for `worker_release_s`, the pass runs `docker unpause` and then
+`serve_restore_command`, and Vast is relisted without a further settle. A
+paused idle job found with nothing serving (after a restart, say) is
+released the same way. `serve_hold: "stop"` stops the idle job like a
+tenant instead; `"off"` leaves it running. Never under a Vast renter.
+
+**A Vast renter on a spot node.** The pause is sent first, as always; on a
+SPOT node Paralon's own agent then stops its workers (~2 s). The pass
+waits up to `spot_pause_wait_docker_s` (20 s; `spot_pause_wait_vm_s`, 5 s,
+while Vast counts a rental but no `C.<id>` container shows -- a VM, or an
+image still pulling), reading the machine every 0.5 s, and kills only what
+is left; the log says which path freed the card. The agent is stopped after
+the wait. On-demand nodes, a live Paralon rental, an unread API and `0`
+kill at once as before. The wait runs inside the pass.
+
+**A grown worker.** After serving, the image worker can keep nearly the
+whole card and never reads within the margin again. On a spot node, a
+worker idle `grown_worker_reset_min` (10) minutes with too little free
+memory is reset: pause the node, wait up to `grown_worker_wait_s` (60 s)
+for the worker to exit, resume -- Paralon reloads it at its normal size. At
+most once per node per `grown_worker_reset_every_s` (4 h; `grown_reset_at`
+in the state file). A worker that ignores the pause is left running.
+
+**Agent up, node offline.** The agent container running is not the node
+online. Running while the node reads offline for `agent_offline_warn_s`
+(600 s) warns once, naming "Invalid agent image" when the agent's last 50
+log lines show it. With two agent containers only the newest is started.
+
 ### Relist prices
 
 Just before it unlists a Vast machine, the tool saves that machine's current
@@ -651,6 +708,15 @@ the tool does not list the machine and logs `hold: cannot relist Vast: ...`.
 | `docker_events` | follow `docker events` on each machine with `paralon_agent`: pause Paralon the moment a non-Paralon container starts, and unlist Vast (`unlist_vast`) and stop your idle job the moment a Paralon rental container starts (default `true`) |
 | `gpu_free_mib` | the GPU counts as free with no compute process and at most this much memory in use (default 500); used before the agent starts after a Vast rental and before Vast is relisted after a Paralon rental |
 | `fast_poll_s` | seconds between passes while a machine recovers after a Vast rental, or waits for the GPU before a Vast relist (default 5) |
+| `worker_relax` | dual mode: an idle Paralon inference worker is no tenant (default `true`; `false` = 0.10.0) -- see Paralon's workers in dual mode |
+| `worker_free_vram_mib`, `idle_job_reserve_mib` | the free-memory margin a relaxed worker keeps (3000), plus while the idle job is not running (512) |
+| `worker_warm_s`, `worker_busy_pct`, `worker_release_s` | loading under this age (180 s); serving at or over this own GPU use (10 %); released after this long under it (180 s) |
+| `serve_hold` | `pause` (default), `stop` or `off`: how the idle job is held while a worker serves |
+| `serve_revert_command`, `serve_restore_command` | shell lines run on the machine after the serve hold / its release (default none) |
+| `render_unlists_vast` | a Paralon render unlists Vast like a tenant (default `false`) |
+| `spot_pause_wait_docker_s`, `spot_pause_wait_vm_s` | under a Vast renter on a spot node, seconds Paralon's pause gets to stop its workers before they are killed (20, 5; 0 = kill at once) |
+| `grown_worker_reset_min`, `grown_worker_reset_every_s`, `grown_worker_wait_s` | the grown-worker reset: idle minutes (10; 0 = off), at most once per (14400 s), wait for the exit (60 s) |
+| `agent_offline_warn_s` | warn once when the agent runs but the node reads offline this long (600; 0 = off) |
 | `idle_job_images` | image name prefixes of your own idle job (a miner, say) on the machine: never a renter, its GPU use does not block the agent's start, and (with `paralon_agent`) it is stopped while a Paralon rental runs and started again after -- a Vast default job through `vastai stop/start instance`, a plain container through Docker (default none) |
 
 The old single-machine format (`vast_machine_id` and `paralon_node_id` at the

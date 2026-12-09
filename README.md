@@ -40,6 +40,28 @@ Web page: `vast-paralon-dual ui` → http://127.0.0.1:8787 (set `VPDUAL_UI_PASSW
 
 Modes per machine: `dual` (both), `vast`, `paralon`. Change them in the UI or with `mode`.
 
+## Spot vs on-demand in dual mode
+
+Set the Paralon node to **spot** for dual mode.
+
+- **Spot:** pausing the node (`available: false`) makes Paralon's own agent
+  stop its workers within about two seconds, and a running Paralon rental
+  can be reclaimed with two minutes' notice -- Vast can always win the GPU.
+  The tool waits for that pause before it stops anything itself.
+- **On-demand:** a higher rate, but a pause does not stop a running worker
+  and a rental cannot be reclaimed. The tool then has to kill Paralon's
+  containers itself, and Paralon's quarantine rules (2026-12-06) say a host
+  killing their containers can get the node quarantined. A worker started
+  while the node was on-demand ignores a pause until it is restarted after
+  the switch to spot.
+
+An idle Paralon inference worker may share the machine with a Vast listing
+and your idle job only while the card keeps **3000 MiB free** (configurable):
+Vast's own bandwidth test fails on a nearly full card and Vast then delists
+the machine. A worker that starts serving pauses your idle job within about
+half a second and takes the machine off Vast until it has been idle for 3
+minutes. Details: [Paralon's workers in dual mode](docs/REFERENCE.md#paralons-workers-in-dual-mode-v0110).
+
 ## Get help
 
 `vast-paralon-dual status --json` is the bug report — attach it with the last 50 journal lines.

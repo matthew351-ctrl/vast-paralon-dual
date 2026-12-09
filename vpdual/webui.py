@@ -1285,6 +1285,18 @@ const HELP = {
   containers: "Containers seen on the machine itself: Vast renters " +
     "(C.<id>) and Paralon rental containers. The machine's own view " +
     "counts before the APIs catch up.",
+  workers: "Paralon's own containers on the machine (dual mode). relaxed: " +
+    "an idle inference worker -- Vast stays listed, your idle job runs " +
+    "beside it. loading: a worker warming up or its model download -- your " +
+    "idle job waits, Vast stays listed. serving: the worker is answering " +
+    "Paralon's requests -- your idle job is paused and Vast unlisted until " +
+    "it has been idle 3 minutes. render: your idle job waits, Vast stays " +
+    "listed. tenant: anything else, or a reading that failed -- Vast is " +
+    "unlisted and your idle job stopped.",
+  vram_margin: "Free GPU memory a relaxed worker must leave (plus a reserve " +
+    "for your idle job while it is not running). Vast's own bandwidth test " +
+    "fails on a nearly full card and the machine is then delisted, so a " +
+    "worker using more is treated as a tenant.",
   gpu: "Compute processes and memory in use on the GPU. The GPU must be " +
     "free (no process, little memory) before the agent starts or Vast is " +
     "relisted after a rental.",
@@ -1325,6 +1337,44 @@ const HELP = {
   "cfg.idle_job_images": "Image name prefixes of your own idle job (a " +
     "miner, say), e.g. me/miner. It is never counted as a renter, is " +
     "stopped while a Paralon rental runs, and is started again after.",
+  "cfg.worker_relax": "Dual mode: an idle Paralon inference worker is no " +
+    "tenant -- Vast stays listed and your idle job runs beside it while the " +
+    "card keeps the free-memory margin. Off: every Paralon container " +
+    "unlists Vast and stops your idle job (0.10.0).",
+  "cfg.worker_free_vram_mib": "Free GPU memory, in MiB, a relaxed worker " +
+    "must leave. Vast's bandwidth test fails on a nearly full card.",
+  "cfg.idle_job_reserve_mib": "Extra free memory, in MiB, kept while your " +
+    "idle job is not running (what it takes when it starts).",
+  "cfg.worker_warm_s": "A worker or its model download younger than this " +
+    "is loading: your idle job waits, Vast stays listed.",
+  "cfg.worker_busy_pct": "A worker's own GPU use at or over this, in %, " +
+    "means it is serving Paralon's requests.",
+  "cfg.worker_release_s": "Seconds every worker must stay under the busy " +
+    "threshold before your idle job is released and Vast relisted.",
+  "cfg.serve_hold": "How your idle job is held while a worker serves. " +
+    "pause: docker pause within about half a second. stop: stopped like " +
+    "for a tenant (slower; a Vast default job through Vast). off: not held.",
+  "cfg.serve_revert_command": "A shell line run on the machine right after " +
+    "the pause, e.g. to put your miner's clock and power tune back to " +
+    "stock (sudo -n nvidia-smi -rgc ...). Empty: none.",
+  "cfg.serve_restore_command": "A shell line run on the machine after the " +
+    "release, e.g. to re-apply your miner's tune. Empty: none.",
+  "cfg.render_unlists_vast": "On: a Paralon render unlists Vast like a " +
+    "tenant. Off: it only holds your idle job; a Vast renter still wins.",
+  "cfg.spot_pause_wait_vm_s": "Spot node, Vast VM renter: seconds to let " +
+    "Paralon's pause stop its workers before they are killed. 0: kill now.",
+  "cfg.spot_pause_wait_docker_s": "Spot node, Vast Docker renter: seconds " +
+    "to let Paralon's pause stop its workers before they are killed. 0: kill now.",
+  "cfg.grown_worker_reset_min": "Spot node: a worker idle this many " +
+    "minutes that keeps the card too full is reset (pause, it exits, " +
+    "resume). 0: never.",
+  "cfg.grown_worker_reset_every_s": "At most one grown-worker reset per " +
+    "node in this many seconds.",
+  "cfg.grown_worker_wait_s": "How long a grown-worker reset waits for the " +
+    "worker to exit before resuming the node.",
+  "cfg.agent_offline_warn_s": "Warn once when the Paralon agent runs but " +
+    "the node reads offline this long (e.g. an agent image Paralon no " +
+    "longer accepts). 0: never.",
   "cfg.vastai_bin": "Path to the vastai command. Under systemd the PATH " +
     "is minimal, so give the full path, e.g. ~/.local/bin/vastai.",
   "cfg.vast_listing": "Fallback listing terms for a relist, used only " +
@@ -1902,6 +1952,32 @@ function card(m, s) {
   return c;
 }
 
+// v0.11.0: Paralon's containers by verdict (workers.py), one coloured word
+// each, the same tone words as the card's states.
+const WORKER_TONE = {relaxed: "st-ok", loading: "st-mut", serving: "st-para",
+                     render: "st-para", tenant: "st-warn"};
+function workerList(ws) {
+  const s = el("span");
+  ws.forEach((w, i) => {
+    if (i) s.append(" · ");
+    const bits = [];
+    if (w.util !== null) bits.push(w.util + "%");
+    if (w.age_s !== null) bits.push(w.age_s + " s");
+    s.append(w.name + " ", tipWord(w.state, WORKER_TONE[w.state] || "st-mut",
+                                   w.why || HELP.workers),
+             bits.length ? " (" + bits.join(", ") + ")" : "");
+  });
+  return s;
+}
+function vramText(v) {
+  const s = el("span");
+  const [word, cls] = v.ok === null ? ["unread", "st-warn"] :
+    v.ok ? ["kept", "st-ok"] : ["short", "st-bad"];
+  s.append((v.free_mib === null ? "?" : v.free_mib) + " MiB free, needs " +
+           v.need_mib + " MiB: ", el("span", cls, word));
+  return s;
+}
+
 function details(m) {
   const d = el("details");
   d.open = opened.has(m.vast_machine_id);
@@ -1929,6 +2005,10 @@ function details(m) {
     else rows.push(["Vast containers", ms.vast_running.join(", ") || "none", "containers"],
                    ["Paralon rentals", ms.paralon_rentals.join(", ") || "none", "containers"],
                    ["GPU", ms.gpu, "gpu"]);
+    if (ms.error === null && ms.workers && ms.workers.length) {
+      rows.push(["Paralon containers", workerList(ms.workers), "workers"]);
+      if (ms.vram) rows.push(["Free VRAM margin", vramText(ms.vram), "vram_margin"]);
+    }
   } else {
     rows.push(["Agent", "not managed (no paralon_agent in the config)", "agent"]);
   }

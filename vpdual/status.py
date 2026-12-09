@@ -50,9 +50,21 @@ def _agent(ctl, cfg, m):
         machine = {"vast_running": list(ms.vast_running(cfg.idle_job_images)),
                    "paralon_rentals": list(ms.paralon_rentals()),
                    "gpu": ms.gpu_text(), "error": None}
+        machine.update(_workers(ctl, m, ms))
     except (AgentError, ValueError) as exc:
         machine = {"error": str(exc)}
     return agent, machine
+
+
+def _workers(ctl, m, ms):
+    """v0.11.0: each running Paralon container's verdict (workers.py:
+    relaxed / loading / serving / render / tenant, its own GPU use, age) and
+    the free-memory margin, from the same machine read."""
+    j = ctl._judgement(m, ms)
+    if j is None:
+        return {"workers": [], "vram": None}
+    return {"workers": [dict(name=n, **s) for n, s in j.states.items()],
+            "vram": dict(j.vram) if j.vram else None}
 
 
 def display_name(m, vm=None):
@@ -232,6 +244,9 @@ def pass_snapshot(ctl, cfg):
     shadow._reclaim_agent = copy.deepcopy(ctl._reclaim_agent)
     shadow._tenant_last_seen = dict(ctl._tenant_last_seen)
     shadow._idle_stop_spell = copy.deepcopy(ctl._idle_stop_spell)
+    shadow._worker_busy = copy.deepcopy(ctl._worker_busy)
+    shadow._relaxed_prev = copy.deepcopy(ctl._relaxed_prev)
+    shadow._relax_unread = dict(ctl._relax_unread)
     shadow._pass_gap = 0.0            # "next pass" follows this one at once
     return status_data(shadow, cfg, read=(ctl.last_read, ctl.last_read_error))
 
@@ -286,6 +301,22 @@ def report(ctl, cfg, machine_id=None, *, doctor_summary=None,
     return text
 
 
+def worker_text(ms):
+    """'name state (12%, 300 s); ...; free 6000 MiB, margin 3000 MiB: kept'."""
+    parts = []
+    for w in ms["workers"]:
+        bits = [f"{w['util']:g}%" if w["util"] is not None else "",
+                f"{w['age_s']} s" if w["age_s"] is not None else ""]
+        bits = ", ".join(b for b in bits if b)
+        parts.append(f"{w['name']} {w['state']}" + (f" ({bits})" if bits else ""))
+    v = ms.get("vram")
+    if v:
+        state = ("unread" if v["ok"] is None else "kept" if v["ok"] else "SHORT")
+        free = "?" if v["free_mib"] is None else v["free_mib"]
+        parts.append(f"free {free} MiB, margin {v['need_mib']} MiB: {state}")
+    return "; ".join(parts)
+
+
 def status_lines(s):
     """The `status` text, line by line (a line may start with "\\n")."""
     lines = [f"policy: {s['policy']}"]
@@ -322,6 +353,8 @@ def status_lines(s):
                     + (", ".join(ms["paralon_rentals"])
                        if ms["paralon_rentals"] else "none")
                     + f"; {ms['gpu']}")
+                if ms.get("workers"):
+                    lines.append("  Paralon containers: " + worker_text(ms))
         else:
             lines.append("  Paralon agent: not managed (no paralon_agent in "
                          "the config)")
