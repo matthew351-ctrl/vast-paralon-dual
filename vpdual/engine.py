@@ -199,6 +199,8 @@ TENANT_HOLD_WARN_S = 600
 # whose GPU reading is unread (one failed `nvidia-smi pmon` never flaps the
 # listing); then it is a tenant.
 RELAX_GRACE_PASSES = 4
+SPOT_POLL_S = 0.5      # the spot pause's wait reads the machine this often
+DEFAULT_SLEEP = time.sleep
 
 
 def _rental_ids(machine):
@@ -225,7 +227,7 @@ def describe_listing(listing):
 
 class Controller:
     def __init__(self, cfg, vast, paralon, store, *, dry_run=False,
-                 clock=time.time, docker=DockerHost):
+                 clock=time.time, docker=DockerHost, sleep=None):
         self.cfg = cfg
         self.docker = docker          # target -> DockerHost (a fake in tests)
         self.vast = vast
@@ -242,6 +244,8 @@ class Controller:
         command = getattr(cfg, "notify_command", "")
         self.notifier = Notifier(command, clock=clock) if command else None
         self.clock = clock
+        # v0.11.0: the spot pause's wait (a fake in tests)
+        self.sleep = sleep if sleep is not None else DEFAULT_SLEEP
         self.state = store.load([m.vast_machine_id for m in cfg.machines])
         self._dirty = False
         self._last_on_demand_warn = {}
@@ -613,6 +617,14 @@ class Controller:
         ok = self._side(m, "paralon", want_off=paralon_off,
                         is_up=paralon_up, force_up=(mode == "paralon"),
                         node=node, block=self._paralon_block(m, machine))
+        # v0.11.0: on a SPOT node the pause (available:false) makes Paralon's
+        # agent stop its own workers; a Vast renter waits that long for it
+        # before they are killed. No C.<id> container yet = a VM rental (or
+        # an image still pulling): the shorter wait.
+        spot_wait = 0
+        if vast_renter and paralon_off and ok and node.spot:
+            spot_wait = (self.cfg.spot_pause_wait_docker_s if on_machine
+                         else self.cfg.spot_pause_wait_vm_s)
         # Rule 1 (every mode): a Vast renter wins the GPU.
         if vast_renter and node.rented:
             self._reclaim(m, node)
@@ -633,7 +645,7 @@ class Controller:
                              rented=self._agent_rented(m, rentals, node.rented,
                                                        vast_renter,
                                                        _rental_ids(machine)),
-                             stored_only=not vast_renter) and ok
+                             stored_only=not vast_renter, spot_wait=spot_wait) and ok
             # AFTER the Vast relist above: a restarted idle job can never hold
             # the relist back (and gpu_free counts the idle job as free anyway).
             ok = self._idle_job(m, machine, paralon_rented, vast_renter,
@@ -1048,7 +1060,7 @@ class Controller:
         t.start()
 
     def _agent(self, m, renter, node, machine=None, prev_free=None, *,
-               rented=None, stored_only=False):
+               rented=None, stored_only=False, spot_wait=0):
         """Rule 1, agent half: the Paralon agent is off while Vast rents.
         `renter`: why a Vast renter has (or may resume onto) the GPU, else
         None. `prev_free`: the start settle's (since, last free pass) carried
@@ -1082,7 +1094,7 @@ class Controller:
             return self._agent_under_renter(
                 m, renter, node.rented if rented is None else rented,
                 containers, control, stored_only,
-                api_rented=bool(node.rented) and not stored_only)
+                api_rented=bool(node.rented) and not stored_only, spot_wait=spot_wait)
         try:
             agent = control.agent(containers)
         except AgentError as exc:
@@ -1163,7 +1175,7 @@ class Controller:
         return True
 
     def _agent_under_renter(self, m, renter, rented, containers, control,
-                            stored_only=False, api_rented=False):
+                            stored_only=False, api_rented=False, spot_wait=0):
         """Stop the agent (unless a Paralon rental runs: it runs the reclaim),
         then KILL the containers it started, whatever the API says of the
         node and whatever agent_control is: they take the renter's GPU. A
@@ -1199,6 +1211,10 @@ class Controller:
                         flags["agent"] = True
                         self._save()  # the owed start is on disk first
                     steps.append(("stop", agent))
+        if (spot_wait and steps and extra and not rented and not stored_only
+                and not self.writes_off):
+            extra = self._spot_pause_wait(m, extra, spot_wait)
+            names = ", ".join(c.name for c in extra)
         start = None
         # Only while the rental's container runs on the machine: with none,
         # the API's "rented" is an error (the node reads offline because the
@@ -1229,6 +1245,42 @@ class Controller:
         if api_rented:
             self._warn_reclaim_slow(m)
         return ok
+
+    def _spot_pause_wait(self, m, extra, wait_s):
+        """The node is paused on a SPOT node (this pass, or before) and its
+        agent still runs: Paralon's agent stops its own workers on a pause
+        (~2 s). Wait up to `wait_s` for `extra` to exit, reading the machine
+        every SPOT_POLL_S, so the card is freed without a kill (Paralon's
+        quarantine rules count killed containers). Returns the containers
+        still to kill: none when the pause freed the card, else the rest.
+        A worker started while the node was on-demand ignores the pause."""
+        ids = {c.id for c in extra}
+        start = self.clock()
+        left = extra
+        # bounded by reads too: a clock that does not move never waits forever
+        for _ in range(int(wait_s / SPOT_POLL_S) + 2):
+            try:
+                left = [c for c in leftovers(self.docker(m.paralon_agent).containers())
+                        if c.id in ids]
+            except AgentError as exc:
+                self._decide(m, f"cannot read the machine while waiting for Paralon's "
+                             f"pause ({exc}): stop its containers now", logging.WARNING)
+                return extra
+            waited = self.clock() - start
+            if not left:
+                self._decide(m, "Vast renter: Paralon's pause stopped its containers ("
+                             + ", ".join(c.name for c in extra)
+                             + f") in {waited:.1f} s -- the card was freed by the pause, "
+                             "nothing killed")
+                return []
+            if waited >= wait_s:
+                break
+            self.sleep(SPOT_POLL_S)
+        self._decide(m, "Vast renter: Paralon's pause did not stop "
+                     + ", ".join(c.name for c in left)
+                     + f" within {wait_s} s (on-demand, or a worker started while the "
+                     "node was on-demand): the card is freed by a kill", logging.WARNING)
+        return left
 
     def _reclaim_start(self, m, agent, flags):
         """The start for a reclaim, or None: only for an agent this tool

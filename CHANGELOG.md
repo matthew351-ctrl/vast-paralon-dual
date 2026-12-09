@@ -52,6 +52,21 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
   fleet's W-493 ("let Vast win during renders"). `render_unlists_vast: true`
   keeps 0.10.0's tenant rule for it.
 
+- **On a spot node, Paralon's own pause frees the card for a Vast renter.**
+  Live-confirmed 2026-12-09: on a SPOT node, `PATCH /nodes/{id}`
+  `available=false` makes Paralon's agent stop its own workers (~1.7 s); on
+  an ON-DEMAND node it does not. When a Vast renter arrives on a spot node,
+  the pause (already sent first by rule 1) is now given
+  `spot_pause_wait_docker_s` (20 s; `spot_pause_wait_vm_s`, 5 s, while no
+  `C.<id>` container shows -- a VM rental) to empty the card, the machine
+  read every 0.5 s; only what is left at the deadline is killed, and the
+  decision log names the path that freed the card. The agent is stopped
+  after the wait (it is what stops the workers). On-demand nodes, a
+  Paralon rental, an unread API and `0` keep 0.10.0's immediate kill. A
+  worker started while the node was on-demand ignores a pause until it is
+  restarted after the switch to spot: the deadline's kill covers it. The
+  wait runs inside the pass (other machines wait up to that long).
+
 ## 0.10.0 — 2026-12-07
 
 Renter safety in dual mode. A Paralon tenant now takes the machine off

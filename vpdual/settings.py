@@ -58,14 +58,16 @@ GROUPS = [
                                     "idle_job_reserve_mib", "worker_warm_s",
                                     "worker_busy_pct", "worker_release_s",
                                     "serve_hold", "serve_revert_command",
-                                    "serve_restore_command", "render_unlists_vast"]),
+                                    "serve_restore_command", "render_unlists_vast",
+                                    "spot_pause_wait_vm_s", "spot_pause_wait_docker_s"]),
     ("Files", ["state_file"]),
 ]
 UNITS = {"poll_interval_s": "s", "fast_poll_s": "s", "reclaim_retry_s": "s",
          "jupyter_refresh_s": "s", "paralon_min_get_interval_s": "s",
          "paralon_max_calls_per_min": "calls/min", "gpu_free_mib": "MiB",
          "worker_free_vram_mib": "MiB", "idle_job_reserve_mib": "MiB",
-         "worker_warm_s": "s", "worker_busy_pct": "%", "worker_release_s": "s"}
+         "worker_warm_s": "s", "worker_busy_pct": "%", "worker_release_s": "s",
+         "spot_pause_wait_vm_s": "s", "spot_pause_wait_docker_s": "s"}
 LISTING_UNITS = {"price_gpu": "$/h", "price_min_bid": "$/h",
                  "price_disk": "$/GB/month", "price_inetu": "$/GB",
                  "price_inetd": "$/GB", "discount_rate": "0-1",

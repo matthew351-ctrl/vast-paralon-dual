@@ -140,6 +140,11 @@ class Config:
     # A Paralon render (blender-render) holds the idle job; true: it also
     # unlists Vast, as a tenant (0.10.0).
     render_unlists_vast: bool = False
+    # Under a Vast renter on a SPOT node: wait this long for Paralon's own
+    # agent to stop its workers after the pause before they are killed
+    # (0: kill at once). VM rentals boot fast: the shorter wait.
+    spot_pause_wait_vm_s: int = 5
+    spot_pause_wait_docker_s: int = 20
     paralon_api_key: str = field(default="", repr=False)  # never printed
 
     def machine(self, vast_machine_id):
@@ -198,7 +203,8 @@ INT_SETTINGS = ("poll_interval_s", "paralon_min_get_interval_s",
                 "fast_poll_s", "jupyter_refresh_s", "worker_free_vram_mib",
                 "worker_warm_s", "worker_busy_pct", "worker_release_s")
 # Whole numbers where 0 is meaningful (none, or off).
-ZERO_INT_SETTINGS = ("idle_job_reserve_mib",)
+ZERO_INT_SETTINGS = ("idle_job_reserve_mib", "spot_pause_wait_vm_s",
+                     "spot_pause_wait_docker_s")
 BOOL_SETTINGS = ("docker_events", "armed", "worker_relax", "render_unlists_vast")
 STR_SETTINGS = ("state_file", "vastai_bin", "paralon_base_url")
 
