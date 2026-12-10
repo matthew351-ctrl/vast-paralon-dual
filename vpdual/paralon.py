@@ -2,8 +2,13 @@
 
 Endpoints used:
   GET   /nodes                  list your nodes
-  PATCH /nodes/{id}             {"available": true|false}
-  POST  /nodes/{id}/reclaim     end a SPOT rental (the renter gets 2 min notice)
+  PATCH /nodes/{id}             {"available": true|false}: false only stops
+                                NEW rentals (the worker keeps running); true
+                                is the resume
+  POST  /nodes/{id}/reclaim     the real pause (the dashboard's Pause button):
+                                stops new rentals AND the node's worker, and
+                                ends an active SPOT rental (the renter gets
+                                ~2 min notice)
 
 Be gentle with the API: GET /nodes is served from a cache for
 `min_get_interval_s` (120 s by default), all calls share a sliding window of

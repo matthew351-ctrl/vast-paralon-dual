@@ -630,8 +630,13 @@ therefore always stopped as above. A paused idle job found with nothing
 serving (after a restart, say) is unpaused. `"off"` leaves the job running.
 Never under a Vast renter.
 
-**A Vast renter on a spot node.** The pause is sent first, as always; on a
-SPOT node Paralon's own agent then stops its workers (~2 s). The pass
+**A Vast renter on a spot node.** The pause (`available: false`) is sent
+first, as always, but it only stops NEW rentals: Paralon's worker keeps
+running (Paralon, 2026-12-10). Paralon's real pause -- the one its
+dashboard's Pause button sends -- is `POST /nodes/{id}/reclaim`, which stops
+new rentals AND the worker; the resume is still `available: true`. With no
+Paralon rental running, the pass sends that reclaim and Paralon's own agent
+then stops its workers (~2 s); a reclaim that fails kills at once. The pass
 waits up to `spot_pause_wait_docker_s` (20 s; `spot_pause_wait_vm_s`, 5 s,
 while Vast counts a rental but no `C.<id>` container shows -- a VM, or an
 image still pulling), reading the machine every 0.5 s, and kills only what
@@ -642,10 +647,20 @@ kill at once as before. The wait runs inside the pass.
 **A grown worker.** After serving, the image worker can keep nearly the
 whole card and never reads within the margin again. On a spot node, a
 worker idle `grown_worker_reset_min` (10) minutes with too little free
-memory is reset: pause the node, wait up to `grown_worker_wait_s` (60 s)
+memory is reset: pause the node with `POST /nodes/{id}/reclaim` (since
+0.11.1; `available: false` leaves the worker running), wait up to `grown_worker_wait_s` (60 s)
 for the worker to exit, resume -- Paralon reloads it at its normal size. At
 most once per node per `grown_worker_reset_every_s` (4 h; `grown_reset_at`
 in the state file). A worker that ignores the pause is left running.
+Because a reclaim ends an active rental, the reset never runs during a
+Paralon rental (API or a rental container, re-read just before the
+reclaim), while a worker serves or renders, or under a Vast renter.
+
+**Known limit: the card while a worker generates.** While Paralon's worker
+is generating, the card is nearly full, and Vast's bandwidth test on a
+listed machine can fail then (Vast may delist it for a while). Paralon plans
+to release idle memory in its worker; until then the serve hold unlists
+Vast while a worker serves, but a short generation can still meet a test.
 
 **Agent up, node offline.** The agent container running is not the node
 online. Running while the node reads offline for `agent_offline_warn_s`
@@ -721,7 +736,7 @@ the tool does not list the machine and logs `hold: cannot relist Vast: ...`.
 | `serve_hold` | `stop` (default: `docker kill`, a Vast default job also `vastai stop instance`), `pause` (opt-in, plain Docker idle jobs only -- Vast destroys a default-job container left paused) or `off`: how the idle job is held while a worker serves |
 | `serve_revert_command`, `serve_restore_command` | shell lines run on the machine after the serve hold / its release (default none) |
 | `render_unlists_vast` | a Paralon render unlists Vast like a tenant (default `false`) |
-| `spot_pause_wait_docker_s`, `spot_pause_wait_vm_s` | under a Vast renter on a spot node, seconds Paralon's pause gets to stop its workers before they are killed (20, 5; 0 = kill at once) |
+| `spot_pause_wait_docker_s`, `spot_pause_wait_vm_s` | under a Vast renter on a spot node, seconds Paralon's pause (reclaim) gets to stop its workers before they are killed (20, 5; 0 = kill at once) |
 | `grown_worker_reset_min`, `grown_worker_reset_every_s`, `grown_worker_wait_s` | the grown-worker reset: idle minutes (10; 0 = off), at most once per (14400 s), wait for the exit (60 s) |
 | `agent_offline_warn_s` | warn once when the agent runs but the node reads offline this long (600; 0 = off) |
 | `idle_job_images` | image name prefixes of your own idle job (a miner, say) on the machine: never a renter, its GPU use does not block the agent's start, and (with `paralon_agent`) it is stopped while a Paralon rental runs and started again after -- a Vast default job through `vastai stop/start instance`, a plain container through Docker (default none) |
@@ -828,7 +843,10 @@ container can be removed with `docker rm`.
 
 - Paralon (`https://paraloncloud.com/api/v1`, `Authorization: Bearer prlc_...`):
   `GET /nodes`, `PATCH /nodes/{id}` with `{"available": true|false}`,
-  `POST /nodes/{id}/reclaim` (spot only). One `GET /nodes` every 2 minutes
+  `POST /nodes/{id}/reclaim` (spot only: the real pause -- stops new rentals
+  and the worker, and ends a running spot rental with ~2 min notice; sent
+  for a Vast renter and for the grown-worker reset; `available: false` only
+  stops new rentals). One `GET /nodes` every 2 minutes
   (shared by all machines); once a minute while one of its nodes is rented or
   an ON-DEMAND node waits available (a late rental container is seen only
   through the API, and on-demand cannot be reclaimed);

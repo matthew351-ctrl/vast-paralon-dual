@@ -44,10 +44,10 @@ Modes per machine: `dual` (both), `vast`, `paralon`. Change them in the UI or wi
 
 Set the Paralon node to **spot** for dual mode.
 
-- **Spot:** pausing the node (`available: false`) makes Paralon's own agent
-  stop its workers within about two seconds, and a running Paralon rental
-  can be reclaimed with two minutes' notice -- Vast can always win the GPU.
-  The tool waits for that pause before it stops anything itself.
+- **Spot:** Paralon's real pause (`POST /nodes/{id}/reclaim`, the dashboard's
+  Pause; `available: false` only stops new rentals) makes its agent stop its
+  workers in about two seconds, and a running rental can be reclaimed with
+  two minutes' notice -- Vast can always win the GPU. The tool waits for it.
 - **On-demand:** a higher rate, but a pause does not stop a running worker
   and a rental cannot be reclaimed. The tool then has to kill Paralon's
   containers itself, and Paralon's quarantine rules (2026-12-06) say a host

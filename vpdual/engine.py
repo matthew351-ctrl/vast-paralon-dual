@@ -620,10 +620,11 @@ class Controller:
         ok = self._side(m, "paralon", want_off=paralon_off,
                         is_up=paralon_up, force_up=(mode == "paralon"),
                         node=node, block=self._paralon_block(m, machine))
-        # v0.11.0: on a SPOT node the pause (available:false) makes Paralon's
-        # agent stop its own workers; a Vast renter waits that long for it
-        # before they are killed. No C.<id> container yet = a VM rental (or
-        # an image still pulling): the shorter wait.
+        # On a SPOT node Paralon's real pause, POST /nodes/{id}/reclaim (its
+        # dashboard's Pause button; v0.11.1: PATCH available:false only stops
+        # new rentals), makes its agent stop its own workers; a Vast renter
+        # waits that long for it before they are killed. No C.<id> container
+        # yet = a VM rental (or an image still pulling): the shorter wait.
         spot_wait = 0
         if vast_renter and paralon_off and ok and node.spot:
             spot_wait = (self.cfg.spot_pause_wait_docker_s if on_machine
@@ -1220,7 +1221,13 @@ class Controller:
                     steps.append(("stop", agent))
         if (spot_wait and steps and extra and not rented and not stored_only
                 and not self.writes_off):
-            extra = self._spot_pause_wait(m, extra, spot_wait)
+            # No Paralon rental runs here (`not rented`), and a Vast renter
+            # has arrived: the reclaim ends no rental, it stops the worker.
+            if self._reclaim_pause(m, renter):
+                extra = self._spot_pause_wait(m, extra, spot_wait)
+            else:
+                self._decide(m, f"{renter}: Paralon's pause (reclaim) was not sent: "
+                             "stop its containers now", logging.WARNING)
             names = ", ".join(c.name for c in extra)
         start = None
         # Only while the rental's container runs on the machine: with none,
@@ -1253,10 +1260,25 @@ class Controller:
             self._warn_reclaim_slow(m)
         return ok
 
+    def _reclaim_pause(self, m, why):
+        """Paralon's real pause, the one its dashboard's Pause button sends
+        (Paralon, 2026-12-10): POST /nodes/{id}/reclaim stops new rentals
+        AND the node's worker; PATCH available:false only stops new rentals.
+        The resume stays PATCH available:true. On a node with an active spot
+        rental the reclaim also ENDS it (the renter gets ~2 min notice): the
+        callers send it only with no Paralon rental running. True once sent."""
+        try:
+            self.paralon.reclaim(m.paralon_node_id)
+        except ParalonError as exc:
+            self._decide(m, f"{why}: Paralon pause (reclaim) failed: {exc}",
+                         logging.WARNING)
+            return False
+        return True
+
     def _spot_pause_wait(self, m, extra, wait_s):
-        """The node is paused on a SPOT node (this pass, or before) and its
-        agent still runs: Paralon's agent stops its own workers on a pause
-        (~2 s). Wait up to `wait_s` for `extra` to exit, reading the machine
+        """The SPOT node was just paused through reclaim (_reclaim_pause) and
+        its agent still runs: Paralon's agent stops its own workers on that
+        pause (~2 s). Wait up to `wait_s` for `extra` to exit, reading the machine
         every SPOT_POLL_S, so the card is freed without a kill (Paralon's
         quarantine rules count killed containers). Returns the containers
         still to kill: none when the pause freed the card, else the rest.
@@ -1345,10 +1367,15 @@ class Controller:
         worker), wait for it to exit, resume -- Paralon reloads it at its
         normal size. Once per node per grown_worker_reset_every_s. The
         took-off flag is on disk before the pause, so a crash between the
-        two writes is resumed by the next pass."""
+        two writes is resumed by the next pass. The pause is reclaim (v0.11.1:
+        PATCH available:false leaves the worker running), which would END an
+        active rental: never while a worker serves or renders, and never with
+        a Paralon rental container on a fresh read of the machine (the
+        caller already requires no rental on this pass's read and the API)."""
         cfg, st, now = self.cfg, self.mstate(m), self.clock()
         if (not cfg.grown_worker_reset_min or machine is None or judged is None
-                or machine.workers is None or not judged.vram):
+                or machine.workers is None or not judged.vram
+                or judged.serving or judged.renders):
             return True
         last = st["grown_reset_at"]
         if last is not None and 0 <= now - last < cfg.grown_worker_reset_every_s:
@@ -1365,18 +1392,25 @@ class Controller:
                 grown.append(c)
         if not grown:
             return True
+        if not self.writes_off:
+            try:      # a rental may have started since this pass's read
+                fresh = self.docker(m.paralon_agent).containers()
+            except AgentError:
+                return True
+            if any(c.running and c.paralon_type == RENTAL for c in fresh):
+                return True
         names = ", ".join(c.name for c in grown)
         self._decide(m, f"Paralon worker {names} idle {cfg.grown_worker_reset_min} min+ "
                      f"with {judged.vram['free_mib']} MiB free (< {judged.vram['need_mib']} "
-                     "MiB): reset it -- pause the spot node, wait for the worker to exit, "
-                     "resume (Paralon reloads it at its normal size)")
+                     "MiB): reset it -- pause the spot node (reclaim), wait for the worker "
+                     "to exit, resume (Paralon reloads it at its normal size)")
         st["grown_reset_at"] = now
         if self.writes_off:
             return True
         st["took_off"]["paralon"] = True
         self._save()                  # the owed resume is on disk before the pause
-        if not self._write(m, "paralon", up=False):
-            return False
+        if not self._reclaim_pause(m, "grown-worker reset"):
+            return False              # the owed resume follows on the next pass
         left, waited = self._wait_gone(m, grown, cfg.grown_worker_wait_s)
         ok = self._write(m, "paralon", up=True)
         if left:
