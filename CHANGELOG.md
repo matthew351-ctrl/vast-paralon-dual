@@ -6,6 +6,35 @@ against: the tool reads `GET /nodes` and writes `PATCH /nodes/{id}`
 (`available`) and `POST /nodes/{id}/reclaim`, on
 `https://paraloncloud.com/api/v1`.
 
+## 0.11.1 — 2026-12-10
+
+A fix to 0.11.0's two spot-node pauses. Paralon confirmed (2026-12-10)
+that `PATCH /nodes/{id}` `available=false` only stops NEW rentals: its
+worker keeps running. The real pause, the one the Paralon dashboard's
+Pause button sends, is `POST /nodes/{id}/reclaim`: it stops new rentals
+AND the worker. (Paralon's docs said PATCH before; they have fixed them.)
+The resume is still `PATCH` `available=true`. No config or state-file
+change.
+
+- **A Vast renter on a spot node:** after the usual `available=false`,
+  the tool now sends `reclaim` before its wait for Paralon's workers to
+  exit, only while no Paralon rental runs (a running spot rental is
+  reclaimed by rule 1, as before). Wait, deadline and the kill of what is
+  left are unchanged; a reclaim that fails kills at once.
+- **The grown-worker reset** pauses with `reclaim` instead of
+  `available=false`, then waits and resumes with `available=true` as
+  before. A reclaim ends an active spot rental (~2 min renter notice), so
+  the reset also never runs while a worker serves or renders, and the
+  machine is re-read just before the reclaim: a Paralon rental container
+  found there skips it. A reclaim that fails leaves the resume owed to the
+  next pass.
+- **Known limit:** while Paralon's worker is generating, the card is
+  nearly full and Vast's bandwidth test on a listed machine can fail.
+  Paralon plans to release idle memory in its worker.
+
+Paralon API: unchanged responses; the `reclaim` call is the one the tool
+already used for rule 1.
+
 ## 0.11.0 — 2026-12-09
 
 Paralon's own workers in dual mode, judged one by one. An idle inference
