@@ -3,7 +3,8 @@ Paralon's pause makes its own agent stop its workers (~1.7 s, live
 2026-12-09). That pause is POST /nodes/{id}/reclaim (Paralon 2026-12-10:
 PATCH available=false only stops new rentals); the tool waits for that
 (spot_pause_wait_docker_s / _vm_s) before stopping the agent, and kills
-only what is left at the deadline. An on-demand node's pause does not stop a worker: killed at once, as before."""
+only what is left at the deadline. An on-demand node's pause does not
+stop a worker: killed at once, as before."""
 
 import unittest
 
